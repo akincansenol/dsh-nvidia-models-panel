@@ -565,3 +565,131 @@ test('runFailover: 自动模式下不把 __auto__ 当首选，思考型模型仍
   assert.deepEqual(calls, ['nvidia/nemotron-3.5-lightning-30b-a3b']); // 普通模型先被调用
   assert.equal(out[out.length - 1].reason.kind, 'stop');
 });
+
+// ───────────────────── max-tokens 自动续写 ─────────────────────
+const chunkFinishMaxTokens = { type: 'finish', reason: { kind: 'max-tokens' } };
+
+test('runFailover: 写一半被 max-tokens 截断 -> 内部自动续写并拼成一段，不把截断提示交给上层', async () => {
+  const calls = [];
+  const streamChild = (opts) => (async function* () {
+    calls.push({ model: opts.model, messages: opts.messages });
+    if (calls.length === 1) {
+      yield chunkText('第一段：');
+      yield chunkFinishMaxTokens;
+      return;
+    }
+    yield chunkText('第二段。');
+    yield chunkFinishStop;
+  })();
+  const out = await collect(runFailover({ model: 'a', messages: [{ role: 'user', content: [{ type: 'text', text: '写个长回答' }] }] },
+    { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }], maxContinuations: 2 }));
+  // 两段正文都发给了用户，中途没有任何 finish
+  const text = out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('');
+  assert.equal(text, '第一段：第二段。');
+  const finishes = out.filter((c) => c.type === 'finish');
+  assert.equal(finishes.length, 1, 'exactly one terminal finish is emitted');
+  assert.equal(finishes[0].reason.kind, 'stop');
+  // 第二次请求的 messages 里带上了第一次产出的正文 + 「继续」
+  assert.equal(calls.length, 2);
+  const cont = calls[1].messages;
+  const assistantTurn = cont.find((m) => m.role === 'assistant');
+  assert.equal(assistantTurn.content[0].text, '第一段：');
+  assert.deepEqual(assistantTurn.source, { provider: 'nvidia', model: 'a' });
+  assert.deepEqual(cont[cont.length - 1], { role: 'user', content: [{ type: 'text', text: '继续' }] });
+});
+
+test('runFailover: 续写次数达上限后不再无限续写，最终如实以 max-tokens 收尾', async () => {
+  let n = 0;
+  const streamChild = () => (async function* () {
+    n += 1;
+    yield chunkText('第' + n + '段');
+    yield chunkFinishMaxTokens; // 永远截断
+  })();
+  const out = await collect(runFailover({ model: 'a', messages: [] },
+    { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }], maxContinuations: 2 }));
+  assert.equal(n, 3, 'initial request + at most 2 continuations');
+  const finishes = out.filter((c) => c.type === 'finish');
+  assert.equal(finishes.length, 1);
+  assert.equal(finishes[0].reason.kind, 'max-tokens');
+});
+
+test('runFailover: maxContinuations=0 时完全关闭续写（保持旧行为：透传截断）', async () => {
+  let n = 0;
+  const streamChild = () => (async function* () { n += 1; yield chunkText('半截'); yield chunkFinishMaxTokens; })();
+  const out = await collect(runFailover({ model: 'a', messages: [] },
+    { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }], maxContinuations: 0 }));
+  assert.equal(n, 1);
+  assert.equal(out[out.length - 1].reason.kind, 'max-tokens');
+});
+
+test('runFailover: 未产出正文就耗尽预算（纯思考）-> 判 EMPTY_ANSWER，绝不续写', async () => {
+  let n = 0;
+  const streamChild = () => (async function* () {
+    n += 1;
+    yield { type: 'reasoning-delta', index: 0, text: '想啊想' };
+    yield chunkFinishMaxTokens;
+  })();
+  const out = await collect(runFailover({ model: 'a', messages: [] },
+    { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }], maxContinuations: 2 }));
+  assert.equal(n, 1, 'no continuation when there is no visible text');
+  assert.equal(out[out.length - 1].reason.kind, 'error');
+  assert.equal(out[out.length - 1].reason.failure.code, 'EMPTY_ANSWER');
+});
+
+test('runFailover: 已吐出工具调用时被截断 -> 不续写（避免把一次工具调用拆成两段）', async () => {
+  let n = 0;
+  const streamChild = () => (async function* () {
+    n += 1;
+    yield { type: 'tool-call-delta', index: 0, name: 'read', argumentsDelta: '{"path"' };
+    yield chunkFinishMaxTokens;
+  })();
+  const out = await collect(runFailover({ model: 'a', messages: [] },
+    { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }], maxContinuations: 2 }));
+  assert.equal(n, 1, 'tool-call truncation must not be continued');
+  assert.equal(out[out.length - 1].reason.kind, 'max-tokens');
+});
+
+test('runFailover: 续写阶段报错 -> 已产出的正文按正常 stop 收尾（不再弹错误）', async () => {
+  let n = 0;
+  const streamChild = () => (async function* () {
+    n += 1;
+    if (n === 1) { yield chunkText('第一段'); yield chunkFinishMaxTokens; return; }
+    yield chunkFinishErr('UPSTREAM', '續寫時挂了');
+  })();
+  const out = await collect(runFailover({ model: 'a', messages: [] },
+    { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }], maxContinuations: 2 }));
+  assert.equal(n, 2);
+  const last = out[out.length - 1];
+  assert.equal(last.type, 'finish');
+  assert.equal(last.reason.kind, 'stop', 'a readable partial answer ends cleanly instead of erroring');
+});
+
+test('runFailover: maxTokens 覆盖值只升不降，且不超过成员自身上限', async () => {
+  const seen = [];
+  const streamChild = (opts) => (async function* () { seen.push(opts.maxTokens); yield chunkText('ok'); yield chunkFinishStop; })();
+  const deps = { streamChild, health: createHealthRegistry(), maxTokens: () => 32768 };
+  await collect(runFailover({ model: 'a', messages: [], maxTokens: 8192 }, { ...deps, candidates: [{ id: 'a', maxTokens: 131072 }] }));
+  await collect(runFailover({ model: 'b', messages: [], maxTokens: 8192 }, { ...deps, candidates: [{ id: 'b', maxTokens: 16384 }] }));
+  // c: 成员未声明上限 -> 用覆盖值
+  await collect(runFailover({ model: 'c', messages: [] }, { ...deps, candidates: [{ id: 'c' }] }));
+  assert.deepEqual(seen, [32768, 16384, 32768]);
+});
+
+test('runFailover: 成功路径的 finish 只发一次（finish 块被扣住后统一补发）', async () => {
+  const streamChild = () => (async function* () { yield chunkText('hi'); yield chunkFinishStop; })();
+  const out = await collect(runFailover({ model: 'a', messages: [] }, { streamChild, health: createHealthRegistry(), candidates: [{ id: 'a' }] }));
+  assert.equal(out.filter((c) => c.type === 'finish').length, 1);
+  assert.equal(out[out.length - 1].reason.kind, 'stop');
+});
+
+// ───────────── 输出预算自愈（index.js 的遗留 8192 → 当前默认） ─────────────
+test('healMaxTokens: 遗留 8192 自愈为当前默认；用户自定义值保留；非法值返回 null', async () => {
+  const { healMaxTokens } = await import('./index.js');
+  assert.equal(healMaxTokens(8192), 32768, 'plugin legacy default heals to the new default budget');
+  assert.equal(healMaxTokens(16384), 16384, 'a deliberate user value is respected');
+  assert.equal(healMaxTokens(1024), 1024, 'even a small deliberate value is respected');
+  assert.equal(healMaxTokens(null), null);
+  assert.equal(healMaxTokens(undefined), null);
+  assert.equal(healMaxTokens(0), null);
+  assert.equal(healMaxTokens(-5), null);
+});

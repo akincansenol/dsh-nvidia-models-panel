@@ -29,6 +29,13 @@ const NIM_COMPLETIONS_URL = 'https://integrate.api.nvidia.com/v1/chat/completion
 const LEGACY_CONTEXT_WINDOW = 131072;
 
 /**
+ * 旧版「一键配置」给所有模型硬编码的输出预算（8192）。
+ * 这些 NIM 模型原生支持 131072，8192 会让稍长的回答写一半就被 max-tokens 截断。
+ * 该值本身是插件的旧默认（不是用户手工设定），故读取配置时按遗留值自愈为 groupConfig.maxTokens。
+ */
+const LEGACY_MAX_TOKENS = 8192;
+
+/**
  * 未上报 context_window 时的宽松默认窗口。宁可声明得宽松一点：
  * 声明过小 → pi-ai 误判溢出（假失败）；声明偏大 → 真超长时上游返回真实报错（诚实失败）。
  */
@@ -275,7 +282,8 @@ async function configureNvidiaModels(ctx, probeResults) {
     id: m.id,
     name: m.name + ' - ' + m.description,
     contextWindow: inferContextWindow(m.id, m.upstreamCtx),
-    maxTokens: 8192,
+    // 用当前默认输出预算（不再是写死的 8192），让新配置的模型一开始就够写长答案。
+    maxTokens: groupConfig.maxTokens,
     input: /vision|vl|omni|diffusion|image/i.test(m.id) ? ['text', 'image'] : ['text'],
   }));
   try {
@@ -540,6 +548,10 @@ const groupConfig = {
   firstTextTimeoutMs: 30000,
   preferredModel: '',
   autoRefreshMs: 300000,
+  // 每个子请求的输出预算：这些 NVIDIA 模型原生支持 131072，8192 太容易写一半被截断。
+  maxTokens: 32768,
+  // 已产出正文却被截断时，内部自动续写的次数上限（用户全程无感）。
+  maxContinuations: 2,
 };
 
 /**
@@ -582,6 +594,17 @@ const AUTO_SEED_MODELS = [
   { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B', description: 'NVIDIA 官方超大参数模型', inputModalities: ['text'] },
   { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: 'DeepSeek 高速长上下文', inputModalities: ['text', 'image'] },
 ];
+
+/**
+ * 输出预算自愈：把旧版「一键配置」写死的 8192 视为遗留默认，换成当前默认预算。
+ * 用户手工设成其它值（含刻意设得很小）一律尊重，返回 null 表示「不声明」。
+ * @param {*} value 配置里的 maxTokens
+ */
+export function healMaxTokens(value) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  if (value === LEGACY_MAX_TOKENS) return groupConfig.maxTokens;
+  return value;
+}
 
 /** 把一组模型条目（id/name/description）规整成组成员形态。 */
 function normalizeGroupMembers(list) {
@@ -634,7 +657,8 @@ async function readNvidiaConfigModels(ctx) {
       description: String(m.description || ''),
       inputModalities: Array.isArray(m.input) ? m.input : (m.inputModalities || ['text']),
       contextWindow,
-      maxTokens: Number.isFinite(m.maxTokens) ? m.maxTokens : null,
+      // 旧版「一键配置」写死的 8192 按遗留默认自愈为当前默认预算，避免把用户答案截在一半。
+      maxTokens: healMaxTokens(m.maxTokens),
     };
   }).filter((m) => m.id && !isNonChatModel(m.id));
 }
@@ -747,6 +771,10 @@ function buildGroupAdapter(ctx, llm) {
     health: groupHealth,
     firstByteTimeoutMs: () => groupConfig.firstByteTimeoutMs,
     firstTextTimeoutMs: () => groupConfig.firstTextTimeoutMs,
+    // 大输出预算 + 截断续写：maxTokens 作用到每个子请求上（从源头少截断），
+    // maxContinuations 是「已写一半却被截断」时的自动续写次数上限（兜底）。
+    maxTokens: () => groupConfig.maxTokens,
+    maxContinuations: () => groupConfig.maxContinuations,
     onAttempt: (info) => {
       // dock 徽标：只在「真正产出正文」的成功尝试里更新当前模型名。
       // info.error 为空且 info.emitted 为真代表该成员给出了可见正文（而非纯思考/失败）。
@@ -814,7 +842,7 @@ async function groupStatusSnapshot(ctx) {
   return {
     ok: true,
     group: 'nvidia-group',
-    config: { firstByteTimeoutMs: groupConfig.firstByteTimeoutMs, firstTextTimeoutMs: groupConfig.firstTextTimeoutMs, preferredModel: groupConfig.preferredModel },
+    config: { firstByteTimeoutMs: groupConfig.firstByteTimeoutMs, firstTextTimeoutMs: groupConfig.firstTextTimeoutMs, preferredModel: groupConfig.preferredModel, maxTokens: groupConfig.maxTokens, maxContinuations: groupConfig.maxContinuations },
     members: members.map((m) => {
       const h = snapshot[m.id] || {};
       return {
@@ -966,6 +994,12 @@ function createNvidiaModelsRoute(ctx) {
           }
           if (Number.isFinite(body.config.autoRefreshMs) && body.config.autoRefreshMs >= 60000) {
             groupConfig.autoRefreshMs = Math.min(3600000, Math.round(body.config.autoRefreshMs));
+          }
+          if (Number.isFinite(body.config.maxTokens) && body.config.maxTokens >= 1024) {
+            groupConfig.maxTokens = Math.min(131072, Math.round(body.config.maxTokens));
+          }
+          if (Number.isFinite(body.config.maxContinuations) && body.config.maxContinuations >= 0) {
+            groupConfig.maxContinuations = Math.min(5, Math.round(body.config.maxContinuations));
           }
         }
         result = { ok: true, config: { ...groupConfig } };

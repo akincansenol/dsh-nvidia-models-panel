@@ -226,6 +226,8 @@ function linkSignal(parent, child) {
  *   childProvider?:string,
  *   skipCooling?:boolean,
  *   firstByteTimeoutMs?:number,
+ *   maxTokens?:number|(()=>number),
+ *   maxContinuations?:number,
  *   onAttempt?:(info:{member:any,error:any,emitted:boolean,sessionId?:string})=>void,
  *   onFailover?:(info:{from:any,to?:any,error:any,sessionId?:string,exhausted?:boolean})=>void,
  * }} deps
@@ -278,84 +280,158 @@ export async function* runFailover(options, deps) {
       lastTriedMember = member;
       const controller = new AbortController();
       const unlink = linkSignal(parentSignal, controller);
-      let gotFirstByte = false;
-      let timedOut = false;
-      let textTimedOut = false;
-      const timer = firstByteTimeoutMs > 0
-        ? setTimeout(() => { if (!gotFirstByte) { timedOut = true; try { controller.abort(); } catch { /* 忽略 */ } } }, firstByteTimeoutMs)
-        : null;
-      // 「首段可见正文」看门狗：模型可能首字节很快（吐思考），却长时间产不出任何正文，
-      // 把整个输出预算全烧在 reasoning 上。超过 firstTextTimeoutMs 仍无正文就中止并切换，
-      // 无论后面还有没有备份成员都要生效 —— 否则用户会干等好几分钟才看到“输出 token 上限”。
-      let textTimer = null;
       let emitted = false;      // 是否已向用户吐出过可见正文（一旦为真就不再无痕切换）
       let failure = null;
       let firstByteMs = 0;
       let lastUsage = null;
       let sawFinish = null;
-      // 在产出第一段「可见正文」之前，先把块缓存起来：若该成员最终只有思考、没有正文，
-      // 就能整段丢弃、静默切换，用户不会看到半截思考或空回答。
-      const buffer = [];
-      const childOptions = { ...options, provider: deps.childProvider || 'nvidia', model: member.id, signal: controller.signal };
+      // 已向用户吐出的正文累积（用于「内部自动续写」时把上文拼回请求）。
+      let emittedText = '';
+      // 是否已吐出半截工具调用：有的话绝不能续写（会把一次工具调用拆成两段）。
+      let emittedToolCall = false;
       const startedAt = Date.now();
+      // 续写次数上限：只在「已产出正文却被 max-tokens 截断」时递增，防止死循环与 token 失控。
+      const rawMaxContinuations = typeof deps.maxContinuations === 'function' ? deps.maxContinuations() : deps.maxContinuations;
+      const maxContinuations = Number.isFinite(rawMaxContinuations) ? Math.max(0, Math.floor(rawMaxContinuations)) : 2;
+      let continuations = 0;
+      let requestOptions = { ...options, provider: deps.childProvider || 'nvidia', model: member.id, signal: controller.signal };
 
-      try {
-        for await (const chunk of deps.streamChild(childOptions)) {
-          if (!gotFirstByte) {
-            gotFirstByte = true;
-            firstByteMs = Date.now() - startedAt;
-            if (timer) clearTimeout(timer);
-            if (firstTextTimeoutMs > 0) {
-              textTimer = setTimeout(() => { if (!emitted) { textTimedOut = true; try { controller.abort(); } catch { /* 忽略 */ } } }, firstTextTimeoutMs);
-            }
-          }
-          if (isErrorFinish(chunk)) {
-            failure = (chunk.reason && chunk.reason.failure) || { code: 'MEMBER_ERROR', message: '模型返回错误' };
-            break;
-          }
-          if (chunk && chunk.type === 'usage' && chunk.usage) lastUsage = chunk.usage;
-          if (chunk && chunk.type === 'finish') sawFinish = chunk;
-
-          if (!emitted) {
-            if (isVisibleOutputChunk(chunk)) {
-              // 第一段正文到达：把之前缓存的块按顺序补发，然后转入实时直通。
-              emitted = true;
-              if (textTimer) { clearTimeout(textTimer); textTimer = null; }
-              for (const b of buffer) yield b;
-              buffer.length = 0;
-              yield chunk;
-            } else {
-              buffer.push(chunk);
-            }
-          } else {
-            yield chunk;
-          }
-          if (sawFinish) break;
+      // 记录已吐出的可见内容：正文用于续写拼接，工具调用则禁止续写。
+      const accumulateEmitted = (piece) => {
+        if (!piece) return;
+        if (piece.type === 'text-delta' && typeof piece.text === 'string') {
+          emittedText += piece.text;
+        } else if (piece.type === 'tool-call-delta') {
+          emittedToolCall = true;
         }
-      } catch (error) {
-        failure = timedOut
-          ? { code: 'FIRST_BYTE_TIMEOUT', message: '首包超时（' + firstByteTimeoutMs + 'ms 内无响应），已自动切换' }
-          : { code: 'MEMBER_THROW', message: describeError(error) };
-      } finally {
-        if (timer) clearTimeout(timer);
-        if (textTimer) clearTimeout(textTimer);
-        unlink();
+      };
+
+      // 单次「向一个成员发一次请求」的完整过程。返回 true 表示该次请求正常结束（可以交给上层），
+      // false 表示这一轮失败（failure 已置位）。
+      async function* runOneStream(opts) {
+        let gotFirstByte = false;
+        let timedOut = false;
+        let textTimedOut = false;
+        let textTimer = null;
+        const timer = firstByteTimeoutMs > 0
+          ? setTimeout(() => { if (!gotFirstByte) { timedOut = true; try { controller.abort(); } catch { /* 忽略 */ } } }, firstByteTimeoutMs)
+          : null;
+        // 在产出第一段「可见正文」之前，先把块缓存起来：若该成员最终只有思考、没有正文，
+        // 就能整段丢弃、静默切换，用户不会看到半截思考或空回答。
+        const buffer = [];
+        // 本次请求自己的 finish（续写时不能沿用上一段的 finish）。
+        sawFinish = null;
+        try {
+          for await (const chunk of deps.streamChild(opts)) {
+            if (!gotFirstByte) {
+              gotFirstByte = true;
+              if (!firstByteMs) firstByteMs = Date.now() - startedAt;
+              if (timer) clearTimeout(timer);
+              if (!emitted && firstTextTimeoutMs > 0) {
+                textTimer = setTimeout(() => { if (!emitted) { textTimedOut = true; try { controller.abort(); } catch { /* 忽略 */ } } }, firstTextTimeoutMs);
+              }
+            }
+            if (isErrorFinish(chunk)) {
+              failure = (chunk.reason && chunk.reason.failure) || { code: 'MEMBER_ERROR', message: '模型返回错误' };
+              return false;
+            }
+            if (chunk && chunk.type === 'usage' && chunk.usage) lastUsage = chunk.usage;
+            // finish 块先扣住不外发：若这次是「写一半被截断」，我们会在续写完毕后
+            // 用最终一次的 finish 收尾，绝不能把中间的 max-tokens 透传给上层（否则又会弹出提示）。
+            if (chunk && chunk.type === 'finish') { sawFinish = chunk; break; }
+
+            if (!emitted) {
+              if (isVisibleOutputChunk(chunk)) {
+                // 第一段正文到达：把之前缓存的块按顺序补发，然后转入实时直通。
+                emitted = true;
+                if (textTimer) { clearTimeout(textTimer); textTimer = null; }
+                for (const b of buffer) { accumulateEmitted(b); yield b; }
+                buffer.length = 0;
+                accumulateEmitted(chunk);
+                yield chunk;
+              } else {
+                buffer.push(chunk);
+              }
+            } else {
+              accumulateEmitted(chunk);
+              yield chunk;
+            }
+          }
+        } catch (error) {
+          failure = timedOut
+            ? { code: 'FIRST_BYTE_TIMEOUT', message: '首包超时（' + firstByteTimeoutMs + 'ms 内无响应），已自动切换' }
+            : { code: 'MEMBER_THROW', message: describeError(error) };
+          return false;
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (textTimer) clearTimeout(textTimer);
+        }
+
+        // 看门狗主动中止时，子流往往报成 “network aborted”，诊断信息不清晰；
+        // 这里以看门狗为准，统一记为「首包超时 / 首段正文超时」，原始错误码留在 cause 里。
+        if (timedOut) {
+          failure = {
+            code: 'FIRST_BYTE_TIMEOUT',
+            message: '首包超时（' + firstByteTimeoutMs + 'ms 内无响应），已自动切换',
+            cause: failure || undefined,
+          };
+          return false;
+        }
+        if (textTimedOut && !emitted) {
+          failure = {
+            code: 'FIRST_TEXT_TIMEOUT',
+            message: '首段正文超时（' + firstTextTimeoutMs + 'ms 内无输出正文），已自动切换',
+            cause: failure || undefined,
+          };
+          return false;
+        }
+        return true;
       }
 
-      // 看门狗主动中止时，子流往往报成 “network aborted”，诊断信息不清晰；
-      // 这里以看门狗为准，统一记为「首包超时 / 首段正文超时」，原始错误码留在 cause 里。
-      if (timedOut) {
-        failure = {
-          code: 'FIRST_BYTE_TIMEOUT',
-          message: '首包超时（' + firstByteTimeoutMs + 'ms 内无响应），已自动切换',
-          cause: failure || undefined,
-        };
-      } else if (textTimedOut && !emitted) {
-        failure = {
-          code: 'FIRST_TEXT_TIMEOUT',
-          message: '首段正文超时（' + firstTextTimeoutMs + 'ms 内无输出正文），已自动切换',
-          cause: failure || undefined,
-        };
+      /** 该成员是否把上下文切碎了（已产出正文却因 max-tokens 被截断），可以自动续写。 */
+      const truncatedMidAnswer = () => Boolean(
+        sawFinish && sawFinish.reason && sawFinish.reason.kind === 'max-tokens' && emitted && !emittedToolCall,
+      );
+
+      /** 构造续写请求：把已产出正文作为 assistant 轮 + 一条「继续」user 轮，交给同一成员接着写。 */
+      const buildContinuationOptions = () => {
+        const history = Array.isArray(options.messages) ? options.messages : [];
+        const provider = deps.childProvider || 'nvidia';
+        const messages = [
+          ...history,
+          { role: 'assistant', source: { provider, model: member.id }, content: [{ type: 'text', text: emittedText }] },
+          { role: 'user', content: [{ type: 'text', text: '继续' }] },
+        ];
+        return { ...requestOptions, messages };
+      };
+
+      // 大输出预算：若上层给了 maxTokens 覆盖值，就作用到每一次子请求上，
+      // 从源头减少「写一半被截断」的概率（续写只是兜底）。
+      // 只升不降，并且绝不超过该成员自己声明的输出上限——否则会被上游判为非法请求。
+      const maxTokensOverride = typeof deps.maxTokens === 'function' ? deps.maxTokens() : deps.maxTokens;
+      const currentMaxTokens = Number.isFinite(options && options.maxTokens) ? options.maxTokens : 0;
+      const memberMaxTokens = Number.isFinite(member && member.maxTokens) && member.maxTokens > 0 ? member.maxTokens : 0;
+      const desiredMaxTokens = Math.max(currentMaxTokens, Number.isFinite(maxTokensOverride) && maxTokensOverride > 0 ? maxTokensOverride : 0);
+      const effectiveMaxTokens = memberMaxTokens > 0 ? Math.min(desiredMaxTokens, memberMaxTokens) : desiredMaxTokens;
+      if (effectiveMaxTokens > 0) {
+        requestOptions = { ...requestOptions, maxTokens: Math.round(effectiveMaxTokens) };
+      }
+
+      try {
+        while (true) {
+          const ok = yield* runOneStream(requestOptions);
+          if (!ok) break;
+          // 正常结束但被截断：继续写，直到写完整、用完续写次数、或上游不再截断。
+          if (truncatedMidAnswer() && continuations < maxContinuations) {
+            continuations += 1;
+            failure = null;
+            requestOptions = buildContinuationOptions();
+            continue;
+          }
+          break;
+        }
+      } finally {
+        unlink();
       }
 
       // 没有产出任何可见正文（典型是“把输出预算全烧在思考上、正文为空”）——
@@ -374,9 +450,15 @@ export async function* runFailover(options, deps) {
         // 走到这里一定已经产出过可见正文（否则上面已判 EMPTY_ANSWER）。
         if (health && typeof health.recordSuccess === 'function') health.recordSuccess(member.id, firstByteMs);
         if (typeof deps.onAttempt === 'function') {
-          try { deps.onAttempt({ member, error: null, emitted, sessionId, firstByteMs, elapsedMs: Date.now() - startedAt, usage: lastUsage, failover: wasFailover, failoverFrom }); } catch { /* 观测失败不影响主流程 */ }
+          try { deps.onAttempt({ member, error: null, emitted, sessionId, firstByteMs, elapsedMs: Date.now() - startedAt, usage: lastUsage, failover: wasFailover, failoverFrom, continuations }); } catch { /* 观测失败不影响主流程 */ }
         }
-        if (!sawFinish) yield { type: 'finish', reason: { kind: 'stop' } };
+        // finish 块在循环里被扣住了，这里统一补发最终一次。
+        // 发生过续写时，多段流拼成的正文与任一单次响应的 replayState 都对不上，
+        // 必须剥掉 replayState（否则上层会按块数校验失败、反而报错）；省略即走「外来 assistant」路径，正常对话不受影响。
+        const finalFinish = sawFinish
+          ? (continuations > 0 ? { type: 'finish', reason: sawFinish.reason } : sawFinish)
+          : { type: 'finish', reason: { kind: 'stop' } };
+        yield finalFinish;
         return;
       }
 
@@ -397,7 +479,17 @@ export async function* runFailover(options, deps) {
       }
 
       if (emitted) {
-        // 已向用户产出内容，无法无痕切换，如实返回错误。
+        // 已向用户产出内容，无法无痕切换。
+        // 若失败发生在「续写」阶段，用户其实已经拿到一段读得通的回答，
+        // 这时再弹一个错误只会破坏体验——干脆按正常结束收尾（只是没写全）。
+        if (continuations > 0) {
+          if (typeof deps.onAttempt === 'function') {
+            try { deps.onAttempt({ member, error: failure, emitted, sessionId, firstByteMs, elapsedMs: Date.now() - startedAt, usage: lastUsage, failover: wasFailover, failoverFrom, continuations, degraded: true }); } catch { /* 忽略 */ }
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
+        }
+        // 尚未进入续写就失败（例如首包后立刻报错），如实返回错误。
         yield { type: 'finish', reason: { kind: 'error', failure: toFailure(lastFailure) } };
         return;
       }
@@ -559,6 +651,8 @@ export function createGroupAdapter(deps) {
           childProvider: deps.childProvider || 'nvidia',
           firstByteTimeoutMs: deps.firstByteTimeoutMs,
           firstTextTimeoutMs: deps.firstTextTimeoutMs,
+          maxTokens: deps.maxTokens,
+          maxContinuations: deps.maxContinuations,
           onAttempt,
           onFailover,
         });
