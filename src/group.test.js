@@ -6,7 +6,7 @@ import {
   isErrorFinish, isContentChunk, createHealthRegistry, rankMembers,
   runFailover, createGroupAdapter, createGroupState, parseGroupState,
   makeSchema, foldGroupEvent, describeError, requestHasImage, memberSupportsImage,
-  isCapabilityMismatch,
+  isCapabilityMismatch, isContextOverflowFailure,
   AUTO_MEMBER_ID, AUTO_MEMBER_NAME, isAutoMemberId,
 } from './group.js';
 
@@ -413,6 +413,73 @@ test('runFailover: all members overflow -> surfaces the overflow error (honest f
   assert.equal(last.reason.kind, 'error');
   assert.equal(last.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED');
 });
+
+test('isContextOverflowFailure: only CONTEXT_WINDOW_EXCEEDED counts', () => {
+  assert.equal(isContextOverflowFailure({ code: 'CONTEXT_WINDOW_EXCEEDED' }), true);
+  assert.equal(isContextOverflowFailure({ code: 'UPSTREAM' }), false);
+  assert.equal(isContextOverflowFailure(null), false);
+});
+
+test('rankMembers: preferLargeContext ranks bigger windows first', () => {
+  const members = [
+    { id: 'tiny', contextWindow: 8192 },
+    { id: 'huge', contextWindow: 1048576 },
+    { id: 'mid', contextWindow: 262144 },
+  ];
+  const order = rankMembers(members, null, '', () => 1000, { preferLargeContext: true }).map((m) => m.id);
+  assert.deepEqual(order, ['huge', 'mid', 'tiny']);
+  // 默认（不传 opts）时保持原顺序，不受窗口影响。
+  assert.deepEqual(rankMembers(members, null, '', () => 1000).map((m) => m.id), ['tiny', 'huge', 'mid']);
+});
+
+test('runFailover: overflow AFTER emitting text -> deliver as normal stop, no error banner', async () => {
+  // pi-ai 在流末尾用 usage 判溢出：正文往往已完整写出，此时弹「本轮运行失败」是误报。
+  const fired = [];
+  const streamChild = (opts) => (async function* () {
+    if (opts.model === 'small') {
+      yield chunkText('这是一段完整且正确的回答');
+      yield chunkFinishErr('CONTEXT_WINDOW_EXCEEDED', 'silent overflow at stream end');
+      return;
+    }
+    yield chunkText('不该被调用');
+    yield chunkFinishStop;
+  })();
+  const deps = {
+    streamChild,
+    health: createHealthRegistry(),
+    candidates: [{ id: 'small', contextWindow: 8192 }, { id: 'big', contextWindow: 1048576 }],
+    onAttempt: (info) => fired.push(info),
+  };
+  const out = await collect(runFailover({ model: 'small', messages: [] }, deps));
+  assert.equal(out.some((c) => c.type === 'text-delta' && c.text.includes('完整且正确')), true);
+  const last = out[out.length - 1];
+  assert.equal(last.reason.kind, 'stop'); // 不再弹「本轮运行失败」
+  assert.equal(out.some((c) => c.type === 'finish' && c.reason.kind === 'error'), false);
+  const attempt = fired.find((f) => f.member.id === 'small' && f.contextOverflowDegraded === true);
+  assert.ok(attempt, '应有一条带 contextOverflowDegraded 标记的 onAttempt');
+});
+
+test('runFailover: overflow BEFORE emitting text -> retry next member with larger context window', async () => {
+  // 未吐正文时溢出：下一个该试窗口大的成员；首轮首选按声明顺序是小窗口，重排后应先试大窗口。
+  const calls = [];
+  const streamChild = (opts) => (async function* () {
+    calls.push(opts.model);
+    if (opts.model === 'small') { yield chunkFinishErr('CONTEXT_WINDOW_EXCEEDED', 'overflow'); return; }
+    yield chunkText('大窗口回答');
+    yield chunkFinishStop;
+  })();
+  const deps = {
+    streamChild,
+    health: createHealthRegistry(),
+    candidates: [{ id: 'small', contextWindow: 8192 }, { id: 'huge', contextWindow: 1048576 }],
+  };
+  // 首选 small（小窗口）先被尝试并溢出；重排后 huge 应被尝试而不是没有更大成员就报错。
+  const out = await collect(runFailover({ model: 'small', messages: [] }, deps));
+  assert.deepEqual(calls, ['small', 'huge']);
+  assert.equal(out.some((c) => c.type === 'text-delta' && c.text.includes('大窗口')), true);
+  assert.equal(out[out.length - 1].reason.kind, 'stop');
+});
+
 
 test('auto member resolveModel uses members\u2019 max context window, not a hardcoded 128K', async () => {
   const adapter = createGroupAdapter({

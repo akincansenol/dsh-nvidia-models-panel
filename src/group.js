@@ -35,6 +35,16 @@ export function isFatalFailure(failure) {
   return Boolean(failure && typeof failure === 'object' && failure.code === 'NO_API_KEY');
 }
 
+/**
+ * 上下文溢出是「这次请求的输入超过该模型窗口」的能力问题，不是模型坏了。
+ * 与 isCapabilityMismatch 区分出来，是因为它还有两个专属处理：
+ *   - 已经吐出正文时按正常结束交付（pi-ai 是在流末尾用 usage 判的，正文往往是完整的）；
+ *   - 需要切换时优先挑上下文窗口更大的成员。
+ */
+export function isContextOverflowFailure(failure) {
+  return Boolean(failure && typeof failure === 'object' && failure.code === 'CONTEXT_WINDOW_EXCEEDED');
+}
+
 export function isCapabilityMismatch(failure) {
   if (!failure || typeof failure !== 'object') return false;
   if (failure.code === 'CONTEXT_WINDOW_EXCEEDED' || failure.code === 'MODEL_SWITCH_COMPACTION_FAILED' || failure.code === 'INVALID_REQUEST') {
@@ -174,15 +184,19 @@ export function describeError(error) {
  * @param {any} health createHealthRegistry() 的实例（可空）
  * @param {string} [preferredId]
  * @param {()=>number} [clock]
+ * @param {object} [opts] { preferLargeContext:boolean } —— 为 true 时（发生上下文溢出、
+ *   需要换更大窗口的成员兜底）把「上下文窗口更大」提到思考型判定之前。
  */
-export function rankMembers(members, health, preferredId, clock) {
+export function rankMembers(members, health, preferredId, clock, opts) {
   const nowFn = typeof clock === 'function' ? clock : () => Date.now();
+  const preferLargeContext = Boolean(opts && opts.preferLargeContext);
   const list = Array.isArray(members) ? members : [];
   const scored = list.map((m, index) => {
     const h = health && typeof health.get === 'function' ? health.get(m.id) : null;
     const coolingDown = Boolean(h && h.cooldownUntil > nowFn());
     const reasoning = !preferredId && isReasoningModel(m && m.id);
-    return { m, index, h, coolingDown, reasoning };
+    const ctx = Number.isFinite(m && m.contextWindow) && m.contextWindow > 0 ? m.contextWindow : 0;
+    return { m, index, h, coolingDown, reasoning, ctx };
   });
   scored.sort((a, b) => {
     if (preferredId) {
@@ -190,6 +204,8 @@ export function rankMembers(members, health, preferredId, clock) {
       if (b.m.id === preferredId && a.m.id !== preferredId) return 1;
     }
     if (a.coolingDown !== b.coolingDown) return a.coolingDown ? 1 : -1;
+    // 上下文溢出兜底时，窗口大的优先（能装下这次输入），先于思考型/失败次数判定。
+    if (preferLargeContext && a.ctx !== b.ctx) return b.ctx - a.ctx;
     if (a.reasoning !== b.reasoning) return a.reasoning ? 1 : -1;
     const af = a.h ? a.h.failCount : 0;
     const bf = b.h ? b.h.failCount : 0;
@@ -245,7 +261,10 @@ export async function* runFailover(options, deps) {
   // 并把思考型模型排到后面。否则 '__auto__' 作为真值会误导排序。
   const rawPreferred = options && options.model;
   const preferredForRank = isAutoMemberId(rawPreferred) ? '' : rawPreferred;
-  const order = rankMembers(deps.candidates, health, preferredForRank);
+  let order = rankMembers(deps.candidates, health, preferredForRank);
+  // 一旦某成员因上下文溢出而需要切换，就把「窗口大」提到排序前面，
+  // 让下一个尝试的是能装下这次输入的大窗口模型，而不是又一个会被撑爆的小模型。
+  let preferLargeContext = false;
 
   // 两轮尝试：
   //  第 1 轮 —— 只试「未冷却」的成员（正常路径）。
@@ -479,7 +498,17 @@ export async function* runFailover(options, deps) {
       }
 
       if (emitted) {
-        // 已向用户产出内容，无法无痕切换。
+        // 已向用户产出内容，无法无痕切换（换人会把两段回答拼在一起）。
+        // 上下文溢出是特例：pi-ai 是在流末尾用 usage 判定的，此时正文往往已完整写完，
+        // 只是输入+cacheRead 超过了声明窗口触发了「silent overflow」误报。若此时弹错误，
+        // 用户会看到「本轮运行失败」却并没有真正的问题；因此按正常结束交付这段完整回答。
+        if (isContextOverflowFailure(failure)) {
+          if (typeof deps.onAttempt === 'function') {
+            try { deps.onAttempt({ member, error: failure, emitted, sessionId, firstByteMs, elapsedMs: Date.now() - startedAt, usage: lastUsage, failover: wasFailover, failoverFrom, contextOverflowDegraded: true }); } catch { /* 忽略 */ }
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
+        }
         // 若失败发生在「续写」阶段，用户其实已经拿到一段读得通的回答，
         // 这时再弹一个错误只会破坏体验——干脆按正常结束收尾（只是没写全）。
         if (continuations > 0) {
@@ -492,6 +521,21 @@ export async function* runFailover(options, deps) {
         // 尚未进入续写就失败（例如首包后立刻报错），如实返回错误。
         yield { type: 'finish', reason: { kind: 'error', failure: toFailure(lastFailure) } };
         return;
+      }
+      // 上下文溢出（且未吐正文）：下一个要试的应该是窗口更大的成员，才装得下这次输入。
+      // 就地重排当前 order：已试过的成员维持在前段（会被 tried 跳过），未试的按窗口从大到小排，
+      // 保证当前 for...of 循环能读到新顺序且不会漏掉任何未试成员。
+      if (isContextOverflowFailure(failure) && !preferLargeContext) {
+        preferLargeContext = true;
+        const done = [];
+        const pending = [];
+        for (const m of order) (tried.has(m.id) ? done : pending).push(m);
+        pending.sort((a, b) => {
+          const ac = Number.isFinite(a && a.contextWindow) && a.contextWindow > 0 ? a.contextWindow : 0;
+          const bc = Number.isFinite(b && b.contextWindow) && b.contextWindow > 0 ? b.contextWindow : 0;
+          return bc - ac;
+        });
+        order.splice(0, order.length, ...done, ...pending);
       }
       if (typeof deps.onFailover === 'function') {
         try { deps.onFailover({ from: member, to: null, error: failure, sessionId, capability, exhausted: false }); } catch { /* 忽略 */ }
