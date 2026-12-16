@@ -165,7 +165,7 @@ test('createGroupAdapter: listModels/resolveModel/prepareCall/stream shapes', as
     streamChild: (opts) => (async function* () { yield chunkText('x:' + opts.model); yield chunkFinishStop; })(),
     health: createHealthRegistry(),
   });
-  assert.deepEqual(adapter.providerInfo('nvidia-group'), { id: 'nvidia-group', name: 'NVIDIA 模型组' });
+  assert.deepEqual(adapter.providerInfo('nvidia-group'), { id: 'nvidia-group', name: 'NVIDIA Group' });
   const list = await adapter.listModels('nvidia-group');
   // First entry is the virtual "auto" member, then the real group members.
   assert.equal(list[0].id, AUTO_MEMBER_ID);
@@ -662,7 +662,7 @@ test('runFailover: 写一半被 max-tokens 截断 -> 内部自动续写并拼成
   const assistantTurn = cont.find((m) => m.role === 'assistant');
   assert.equal(assistantTurn.content[0].text, '第一段：');
   assert.deepEqual(assistantTurn.source, { provider: 'nvidia', model: 'a' });
-  assert.deepEqual(cont[cont.length - 1], { role: 'user', content: [{ type: 'text', text: '继续' }] });
+  assert.deepEqual(cont[cont.length - 1], { role: 'user', content: [{ type: 'text', text: 'Continue' }] });
 });
 
 test('runFailover: 续写次数达上限后不再无限续写，最终如实以 max-tokens 收尾', async () => {

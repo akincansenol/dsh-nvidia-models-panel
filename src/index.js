@@ -18,7 +18,8 @@ export const inject = ['commands', 'configEditor'];
 
 /** NVIDIA NIM public endpoints (model list is anonymous-readable; completions need a key). */
 const NIM_MODELS_URL = 'https://integrate.api.nvidia.com/v1/models';
-const NIM_COMPLETIONS_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
+const ONE_BALANCE_BASE_URL = (process.env.ONE_BALANCE_BASE_URL || 'https://one-balance.eplani.com.tr/api/compat').replace(/\/+$/, '');
+const ONE_BALANCE_COMPLETIONS_URL = ONE_BALANCE_BASE_URL + '/chat/completions';
 
 /**
  * 旧版「一键配置」给所有模型硬编码的上下文窗口（131072 = 128K）。
@@ -48,6 +49,22 @@ const DEFAULT_CONTEXT_WINDOW = 1048576;
  * @param {string} id 模型 id
  * @param {number} [upstreamCtx] 上游上报的 context_window（若有）
  */
+export function inferReasoning(id, upstreamReasoning) {
+  if (upstreamReasoning === true) return true;
+  const s = String(id || '');
+  return /reason|thinking|omni|r1\b|qwq|qwen3|deepseek-(r1|v3\.2|v4)|kimi-k|glm-[45]|nemotron-3|minimax-m|mistral-large-4|gpt-oss|step-[35]/i.test(s);
+}
+
+export function inferVision(id) {
+  const s = String(id || '');
+  return /vision|vl\b|omni|diffusion|image|multimodal|muse-glimmer|mistral-large-4|kimi-k(2\.5|3)|gemma-[34]|llama-4|deepseek-v4/i.test(s);
+}
+
+export function inferMaxTokens(id, upstreamMax) {
+  if (Number.isFinite(upstreamMax) && upstreamMax > 0) return Math.round(upstreamMax);
+  return Math.max(groupConfig.maxTokens, inferReasoning(id) ? 32768 : 16384);
+}
+
 export function inferContextWindow(id, upstreamCtx) {
   if (Number.isFinite(upstreamCtx) && upstreamCtx > 0) return Math.round(upstreamCtx);
   const s = String(id || '');
@@ -59,62 +76,59 @@ export function inferContextWindow(id, upstreamCtx) {
 
 /** Chinese blurbs per publisher prefix, used to build per-model descriptions. */
 const PUBLISHER_BLURBS = {
-  nvidia: 'NVIDIA 官方',
-  'nv-mistralai': 'NVIDIA 与 Mistral 联合优化',
-  meta: 'Meta Llama 系列',
-  'deepseek-ai': 'DeepSeek 系列',
-  'z-ai': '智谱 GLM 系列',
-  moonshotai: '月之暗面 Kimi 系列',
-  qwen: '阿里通义千问系列',
-  google: 'Google 开源模型',
-  microsoft: '微软 Phi 系列',
-  mistralai: 'Mistral AI 系列',
-  openai: 'OpenAI 开源模型',
-  '01-ai': '零一万物 Yi 系列',
-  ai21labs: 'AI21 Jamba 系列',
-  ibm: 'IBM Granite 系列',
-  bigcode: 'BigCode 代码模型',
-  databricks: 'Databricks 模型',
-  snowflake: 'Snowflake Arctic 系列',
-  writer: 'Writer Palmyra 系列',
-  poolside: 'Poolside 代码模型',
-  minimaxai: 'MiniMax 系列',
-  'stepfun-ai': '阶跃星辰系列',
-  zyphra: 'Zyphra 系列',
-  adept: 'Adept 模型',
-  aisingapore: 'AI Singapore SEA-LION 系列',
+  nvidia: 'NVIDIA Official',
+  'nv-mistralai': 'NVIDIA & Mistral co-optimized',
+  meta: 'Meta Llama series',
+  'deepseek-ai': 'DeepSeek series',
+  'z-ai': 'Zhipu GLM series',
+  moonshotai: 'Moonshot Kimi series',
+  qwen: 'Alibaba Qwen series',
+  google: 'Google open models',
+  microsoft: 'Microsoft Phi series',
+  mistralai: 'Mistral AI series',
+  openai: 'OpenAI open models',
+  '01-ai': '01.AI Yi series',
+  ai21labs: 'AI21 Jamba series',
+  ibm: 'IBM Granite series',
+  bigcode: 'BigCode coding models',
+  databricks: 'Databricks models',
+  snowflake: 'Snowflake Arctic series',
+  writer: 'Writer Palmyra series',
+  poolside: 'Poolside coding models',
+  minimaxai: 'MiniMax series',
+  'stepfun-ai': 'StepFun series',
+  zyphra: 'Zyphra series',
+  adept: 'Adept models',
+  aisingapore: 'AI Singapore SEA-LION series',
 };
 
-/** Built-in fallback shown when the upstream API is unreachable. */
 const BUILTIN_MODELS = [
-  { id: 'nvidia/llama-3.1-nemotron-70b-instruct', name: 'Llama 3.1 Nemotron 70B', description: 'NVIDIA 旗舰推理模型，擅长复杂推理、编码与数学' },
-  { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B', description: 'NVIDIA 官方超大参数模型，推理与编码能力极强' },
-  { id: 'nvidia/nemotron-3-super-120b-a12b', name: 'Nemotron 3 Super 120B', description: 'NVIDIA 官方高性能均衡型，适合企业级任务' },
-  { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', name: 'Nemotron 3.5 Lightning 30B', description: 'NVIDIA 官方轻量高速 MoE，响应快成本低' },
-  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Nemotron 3 Nano Omni 30B', description: 'NVIDIA 官方全模态模型，支持文本与图像' },
-  { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: 'DeepSeek 系列，长上下文，支持文本与图像' },
-  { id: 'moonshotai/kimi-k3', name: 'Kimi K3', description: '月之暗面 Kimi 系列，百万级上下文窗口' },
-  { id: 'z-ai/glm-5.3', name: 'GLM-5.3', description: '智谱 GLM 系列，强推理与长上下文' },
-  { id: 'meta/llama-3.2-90b-vision-instruct', name: 'Llama 3.2 90B Vision', description: 'Meta Llama 系列，多语言视觉理解' },
-  { id: 'mistralai/mistral-7b-instruct-v0.3', name: 'Mistral 7B Instruct v0.3', description: 'Mistral AI 系列，轻量高效通用模型' },
+  { id: 'nvidia/llama-3.1-nemotron-70b-instruct', name: 'Llama 3.1 Nemotron 70B', description: 'NVIDIA flagship reasoning model for complex reasoning, coding, and math' },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B', description: 'NVIDIA ultra-large model with strong reasoning and coding' },
+  { id: 'nvidia/nemotron-3-super-120b-a12b', name: 'Nemotron 3 Super 120B', description: 'NVIDIA balanced high-performance model for enterprise tasks' },
+  { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', name: 'Nemotron 3.5 Lightning 30B', description: 'NVIDIA lightweight fast MoE model' },
+  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Nemotron 3 Nano Omni 30B', description: 'NVIDIA omni-modal model supporting text and image' },
+  { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: 'DeepSeek long-context model supporting text and image' },
+  { id: 'moonshotai/kimi-k3', name: 'Kimi K3', description: 'Moonshot Kimi series with 1M context window' },
+  { id: 'z-ai/glm-5.3', name: 'GLM-5.3', description: 'Zhipu GLM series with strong reasoning and long context' },
+  { id: 'meta/llama-3.2-90b-vision-instruct', name: 'Llama 3.2 90B Vision', description: 'Meta Llama multilingual vision-language model' },
+  { id: 'mistralai/mistral-7b-instruct-v0.3', name: 'Mistral 7B Instruct v0.3', description: 'Mistral AI lightweight general-purpose model' },
 ];
 
-/** Build a short Chinese blurb for one model id. */
 function describeModel(id) {
   const slash = id.indexOf('/');
   const publisher = slash > 0 ? id.slice(0, slash) : '';
   const bare = slash > 0 ? id.slice(slash + 1) : id;
-  const who = PUBLISHER_BLURBS[publisher] || (publisher ? publisher + ' 发布' : 'NVIDIA NIM 托管');
-  let kind = '通用大语言模型';
+  const who = PUBLISHER_BLURBS[publisher] || (publisher ? 'Published by ' + publisher : 'Hosted on NVIDIA NIM');
+  let kind = 'general-purpose LLM';
   const lower = bare.toLowerCase();
-  if (/vision|vl|omni|diffusion|image/.test(lower)) kind = '支持视觉/多模态输入';
-  else if (/coder|code/.test(lower)) kind = '专攻代码生成与补全';
-  else if (/embed|rerank|reward/.test(lower)) kind = '检索/评测类模型';
-  else if (/reason|thinking|r1/.test(lower)) kind = '强化推理能力';
-  return who + '，' + kind + '。';
+  if (/vision|vl|omni|diffusion|image/.test(lower)) kind = 'vision/multimodal input';
+  else if (/coder|code/.test(lower)) kind = 'code generation & completion';
+  else if (/embed|rerank|reward/.test(lower)) kind = 'retrieval/evaluation model';
+  else if (/reason|thinking|r1/.test(lower)) kind = 'enhanced reasoning';
+  return who + ' — ' + kind + '.';
 }
 
-/** True for model families the chat-completions probe cannot meaningfully call. */
 function isNonChatModel(id) {
   // embed/rerank/reward/diffusion——不是对话模型；
   // guard/safety/calibration/parse/translate——是专用模型，放进模型组只会每一轮都失败。
@@ -223,152 +237,151 @@ function describeEntries(entries) {
 async function configureNvidiaModels(ctx, probeResults) {
   const configEditor = await withConfigEditor(ctx, (editor) => editor);
   if (!configEditor) {
-    return { ok: false, error: 'configEditor 服务不可用，无法写入配置' };
+    return { ok: false, error: 'configEditor service unavailable; cannot write config' };
   }
   const detection = await detectNvidiaModels();
   const allModels = detection.models;
   if (detection.source === 'live') lastDetectedModels = normalizeGroupMembers(allModels);
-  const source = detection.source === 'live' ? 'NVIDIA API 实时检测' : '内置目录';
+  const source = detection.source === 'live' ? 'NVIDIA API live detection' : 'built-in catalog';
   let available;
   let droppedUnavailable = 0;
   let droppedNonChat = 0;
+  const probeEntry = (id) => probeResults && probeResults[id];
+  const isProbeOk = (v) => v === 'ok' || (v && typeof v === 'object' && v.status === 'ok');
   if (probeResults && typeof probeResults === 'object' && Object.keys(probeResults).length > 0) {
-    available = allModels.filter((m) => probeResults[m.id] === 'ok');
+    available = allModels.filter((m) => isProbeOk(probeEntry(m.id)));
     droppedUnavailable = allModels.length - available.length;
   } else {
     available = allModels.filter((m) => !isNonChatModel(m.id));
     droppedNonChat = allModels.length - available.length;
   }
   if (available.length === 0) {
-    return { ok: false, error: '没有试调用通过的可用模型，未写入。请先确认 API Key 有效后重新试调用。' };
+    return { ok: false, error: 'No verified available models to write. Ensure your One-Balance API Key is valid and re-run verification.' };
   }
-  // Locate the llm-pi-ai row by identity across every plausible field and
-  // fall back to the configuration() projection before giving up.
   let entries;
   try {
     entries = configEditor.entries();
   } catch (error) {
-    return { ok: false, error: '读取配置条目失败：' + String((error && error.message) || error) };
+    return { ok: false, error: 'Failed to read config entries: ' + String((error && error.message) || error) };
   }
   if (!Array.isArray(entries)) {
-    return { ok: false, error: '配置条目返回异常：' + JSON.stringify(entries).slice(0, 200) };
+    return { ok: false, error: 'Unexpected config entries payload: ' + JSON.stringify(entries).slice(0, 200) };
   }
   let configs = [];
   try {
-    configs = configEditor.configuration();
+    configs = typeof configEditor.configuration === 'function' ? configEditor.configuration() : [];
   } catch {
     configs = [];
   }
   let llmEntry = entries.find(isLlmPiAiEntry);
-  let llmHit = null;
-  if (llmEntry) {
-    llmHit = (Array.isArray(configs) ? configs : []).find((c) => c && c.entry === llmEntry) || null;
-  } else {
-    llmHit = (Array.isArray(configs) ? configs : []).find((c) => c && isLlmPiAiEntry(c.entry)) || null;
-    if (llmHit) llmEntry = llmHit.entry;
+  let llmHit = llmEntry ? { entry: llmEntry, override: llmEntry.options && llmEntry.options.config } : null;
+  if (!llmEntry && Array.isArray(configs)) {
+    const cfgHit = configs.find((c) => isLlmPiAiEntry(c) || isLlmPiAiEntry(c && c.entry));
+    if (cfgHit) {
+      llmEntry = cfgHit.entry || cfgHit;
+      llmHit = { entry: llmEntry, override: cfgHit.override };
+    }
   }
   if (!llmEntry) {
     return {
       ok: false,
-      error: '未找到 llm-pi-ai 配置项（entries 共 ' + entries.length + ' 条）。诊断信息：' + JSON.stringify(describeEntries(entries)).slice(0, 900),
+      error: 'llm-pi-ai config entry not found (' + entries.length + ' entries). Diagnostics: ' + JSON.stringify(describeEntries(entries)).slice(0, 900),
     };
   }
   let existingCount = 0;
-  if (llmHit && llmHit.override && llmHit.override.providers && llmHit.override.providers.nvidia) {
-    const models = llmHit.override.providers.nvidia.models;
+  if (llmHit && llmHit.override?.providers?.['one-balance-nvidia']) {
+    const models = llmHit.override.providers['one-balance-nvidia'].models;
     existingCount = Array.isArray(models) ? models.length : 0;
   }
-  const nextModels = available.map((m) => ({
-    id: m.id,
-    name: m.name + ' - ' + m.description,
-    contextWindow: inferContextWindow(m.id, m.upstreamCtx),
-    // 用当前默认输出预算（不再是写死的 8192），让新配置的模型一开始就够写长答案。
-    maxTokens: groupConfig.maxTokens,
-    input: /vision|vl|omni|diffusion|image/i.test(m.id) ? ['text', 'image'] : ['text'],
-  }));
+  const nextModels = available.map((m) => {
+    const p = probeEntry(m.id);
+    const probedReasoning = p && typeof p === 'object' && typeof p.reasoning === 'boolean' ? p.reasoning : undefined;
+    return {
+      id: 'custom-nvidia/' + m.id,
+      name: m.name + ' - ' + m.description,
+      contextWindow: inferContextWindow(m.id, m.upstreamCtx),
+      maxTokens: inferMaxTokens(m.id, m.upstreamMaxTokens),
+      reasoning: inferReasoning(m.id, probedReasoning ?? m.upstreamReasoning),
+      input: inferVision(m.id) ? ['text', 'image'] : ['text'],
+    };
+  });
   try {
     await configEditor.edit(llmEntry, (current, inherited) => {
-      // Start from inherited ∪ override so unrelated providers and fields survive.
       const base = { ...(inherited || {}), ...(current || {}) };
       const baseProviders = base.providers || {};
-      const baseNvidia = baseProviders.nvidia || {};
+      const baseOneBalanceNvidia = baseProviders['one-balance-nvidia'] || {};
       return {
         ...base,
         providers: {
           ...baseProviders,
-          nvidia: {
-            ...baseNvidia,
-            apiKeyEnv: baseNvidia.apiKeyEnv || 'NVIDIA_API_KEY',
+          'one-balance-nvidia': {
+            ...baseOneBalanceNvidia,
+            api: baseOneBalanceNvidia.api || 'openai-completions',
+            apiKeyEnv: 'ONE_BALANCE_API_KEY',
+            baseUrl: ONE_BALANCE_BASE_URL,
             models: nextModels,
           },
         },
       };
     });
   } catch (error) {
-    return { ok: false, error: '写入配置失败：' + String((error && error.message) || error) };
+    return { ok: false, error: 'Failed to write config: ' + String((error && error.message) || error) };
   }
   const droppedNote = droppedUnavailable > 0
-    ? '，剔除 ' + droppedUnavailable + ' 个试调用未通过的模型'
-    : (droppedNonChat > 0 ? '，跳过 ' + droppedNonChat + ' 个非对话模型' : '');
+    ? ', excluded ' + droppedUnavailable + ' failed models'
+    : (droppedNonChat > 0 ? ', skipped ' + droppedNonChat + ' non-chat models' : '');
   return {
     ok: true,
-    message: '已' + (existingCount ? '更新（原 ' + existingCount + ' 个模型）' : '写入') + ' nvidia 供应商：' + nextModels.length + ' 个【试调用可用】模型' + droppedNote + '（来源：' + source + '）。模型名称后附简介，现在对话框的模型选择器即可选用；凭据与正式路由共用，下一次请求即生效。',
+    message: (existingCount ? 'Updated (was ' + existingCount + ') ' : 'Configured ') + 'one-balance-nvidia provider: ' + nextModels.length + ' verified models' + droppedNote + ' (source: ' + source + '). Available immediately in the chat model picker.',
   };
 }
 
-/** Query NVIDIA NIM for the live model list; falls back to the built-in catalog. */
 async function detectNvidiaModels() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const apiKey = await resolveKeyFromContext();
     const headers = { accept: 'application/json' };
-    if (apiKey) headers.authorization = 'Bearer ' + apiKey;
     const upstream = await fetch(NIM_MODELS_URL, { headers, signal: controller.signal });
     if (!upstream.ok) {
-      return { ok: false, reason: 'NVIDIA API 返回 HTTP ' + upstream.status, source: 'builtin', models: BUILTIN_MODELS };
+      return { ok: false, reason: 'NVIDIA API returned HTTP ' + upstream.status, source: 'builtin', models: BUILTIN_MODELS };
     }
     const data = await upstream.json();
     const raw = Array.isArray(data && data.data) ? data.data : [];
     if (raw.length === 0) {
-      return { ok: false, reason: 'NVIDIA API 返回了空列表', source: 'builtin', models: BUILTIN_MODELS };
+      return { ok: false, reason: 'NVIDIA API returned an empty list', source: 'builtin', models: BUILTIN_MODELS };
     }
     const models = raw.map((m) => ({
       id: String(m.id || ''),
-      name: String(m.id || '').split('/').pop() || String(m.id || ''),
+      name: formatModelName(String(m.id || '')),
       description: describeModel(String(m.id || '')),
       upstreamCtx: (Number.isFinite(m.context_window) && m.context_window > 0)
         ? m.context_window
         : (Number.isFinite(m.context_length) && m.context_length > 0 ? m.context_length : undefined),
+      upstreamMaxTokens: (Number.isFinite(m.max_tokens) && m.max_tokens > 0) ? m.max_tokens : (Number.isFinite(m.max_output_tokens) && m.max_output_tokens > 0 ? m.max_output_tokens : undefined),
+      upstreamReasoning: typeof m.reasoning === 'boolean' ? m.reasoning : (typeof m.supports_reasoning === 'boolean' ? m.supports_reasoning : undefined),
     })).filter((m) => m.id);
     models.sort((a, b) => a.id.localeCompare(b.id));
-    return { ok: true, source: 'live', count: models.length, models, keyFound: Boolean(apiKey) };
+    return { ok: true, source: 'live', count: models.length, models };
   } catch (error) {
-    const reason = error && error.name === 'AbortError' ? '连接超时（15 秒）' : String((error && error.message) || error);
-    return { ok: false, reason: '无法访问 NVIDIA API：' + reason, source: 'builtin', models: BUILTIN_MODELS };
+    const reason = error && error.name === 'AbortError' ? 'Connection timeout (15s)' : String((error && error.message) || error);
+    return { ok: false, reason: 'Cannot reach NVIDIA API: ' + reason, source: 'builtin', models: BUILTIN_MODELS };
   } finally {
     clearTimeout(timer);
   }
 }
 
-/**
- * Probe one model with a streaming completion call. Availability is decided by
- * the FIRST response byte, not the full completion — thinking models can take
- * a long time to finish, but their first chunk arrives in seconds. The stream
- * is aborted as soon as the first byte lands.
- */
 async function probeStreaming(id, apiKey, maxTokens, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers = { 'content-type': 'application/json', accept: 'text/event-stream' };
     if (apiKey) headers.authorization = 'Bearer ' + apiKey;
-    const response = await fetch(NIM_COMPLETIONS_URL, {
+    const response = await fetch(ONE_BALANCE_COMPLETIONS_URL, {
       method: 'POST',
       headers,
       signal: controller.signal,
       body: JSON.stringify({
-        model: id,
+        model: id.startsWith('custom-nvidia/') ? id : 'custom-nvidia/' + id,
         messages: [{ role: 'user', content: 'ping' }],
         max_tokens: maxTokens,
         stream: true,
@@ -378,18 +391,22 @@ async function probeStreaming(id, apiKey, maxTokens, timeoutMs) {
       return { kind: 'http-error', response };
     }
     if (!response.body || typeof response.body.getReader !== 'function') {
-      // No streaming body support: a 200 still means the endpoint accepted the model.
       return { kind: 'ok-no-stream' };
     }
     const reader = response.body.getReader();
     try {
       const first = await reader.read();
       if (first && first.done) {
-        return { kind: 'ok-no-stream' };
+        return { kind: 'ok-no-stream', reasoning: false };
       }
-      return { kind: 'ok-stream' };
+      let reasoning = false;
+      try {
+        const chunkText = new TextDecoder().decode(first.value);
+        if (/"reasoning_content"|"reasoning"/.test(chunkText)) reasoning = true;
+      } catch {}
+      return { kind: 'ok-stream', reasoning };
     } finally {
-      try { reader.releaseLock(); } catch { /* the abort below already tore the stream down */ }
+      try { reader.releaseLock(); } catch {}
       controller.abort();
     }
   } catch (error) {
@@ -399,71 +416,72 @@ async function probeStreaming(id, apiKey, maxTokens, timeoutMs) {
   }
 }
 
-/** Extract NVIDIA's error message from a failed response, best-effort. */
 async function extractErrorHint(response) {
   try {
-    const errBody = await response.json();
-    const msg = errBody && errBody.detail ? String(errBody.detail) : (errBody && errBody.message ? String(errBody.message) : '');
-    return msg ? '：' + msg.slice(0, 160) : '';
+    const raw = (await response.text()).trim();
+    if (!raw) return '';
+    try {
+      const errBody = JSON.parse(raw);
+      const msg = errBody && (errBody.detail || errBody.message || (errBody.error && errBody.error.message))
+        ? String(errBody.detail || errBody.message || errBody.error.message)
+        : raw;
+      return msg ? ': ' + msg.slice(0, 160) : '';
+    } catch {
+      return ': ' + raw.slice(0, 160);
+    }
   } catch {
     return '';
   }
 }
 
-/**
- * Probe one model with a real completion call. Thinking/reasoning models
- * reject tiny output budgets, so the first attempt uses max_tokens=1024 and
- * a 400/422 response retries once with a larger budget before declaring fail.
- * Availability is confirmed by the first streamed byte, so slow thinkers are
- * not misjudged as timeouts.
- */
-async function testNvidiaModel(id) {
+async function testNvidiaModel(id, customTimeoutMs) {
+  const t1 = Number.isFinite(customTimeoutMs) && customTimeoutMs >= 5000 ? Math.min(180000, Math.round(customTimeoutMs)) : 60000;
+  const t2 = Math.min(180000, Math.max(90000, Math.round(t1 * 1.5)));
   if (isNonChatModel(id)) {
-    return { id, status: 'skip', detail: '非对话模型（embed/rerank 等），未试调用' };
+    return { id, status: 'skip', detail: 'Non-chat model (embed/rerank/etc.), skipped' };
   }
   try {
     const apiKey = await resolveKeyFromContext();
-    let probe = await probeStreaming(id, apiKey, 1024, 30000);
+    let probe = await probeStreaming(id, apiKey, 1024, t1);
     if (probe.kind === 'http-error' && (probe.response.status === 400 || probe.response.status === 422)) {
       const firstHint = await extractErrorHint(probe.response);
-      probe = await probeStreaming(id, apiKey, 8192, 45000);
+      probe = await probeStreaming(id, apiKey, 8192, t2);
       if (probe.kind === 'ok-stream' || probe.kind === 'ok-no-stream') {
-        return { id, status: 'ok', detail: '试调用成功（需较大输出预算）' };
+        return { id, status: 'ok', reasoning: Boolean(probe.reasoning), detail: 'Verified (higher output budget required)' };
       }
       if (probe.kind === 'http-error') {
         const hint = (await extractErrorHint(probe.response)) || firstHint;
-        const map = { 401: '鉴权失败（401）——需要有效的 NVIDIA API Key', 403: '无权限（403）——当前密钥无权调用该模型', 404: '模型不可用（404）——端点不接受该模型', 429: '限流（429）——请求过于频繁或配额耗尽' };
+        const map = { 401: 'Auth failed (401) — valid One-Balance API Key required', 403: 'Forbidden (403) — invalid key or insufficient permissions', 404: 'Model unavailable (404) — endpoint rejected this model', 429: 'Rate limited (429) — too many requests or quota exhausted' };
         const known = map[probe.response.status];
-        return { id, status: 'fail', detail: (known || '调用失败（HTTP ' + probe.response.status + '）') + hint };
+        return { id, status: 'fail', detail: (known || 'Request failed (HTTP ' + probe.response.status + ')') + hint };
       }
       const abortRetry = probe.error && probe.error.name === 'AbortError';
-      return { id, status: 'fail', detail: abortRetry ? '首包超时（45 秒无响应）' : '网络错误：' + String((probe.error && probe.error.message) || probe.error) };
+      return { id, status: 'fail', detail: abortRetry ? 'First-byte timeout (' + Math.round(t2 / 1000) + 's)' : 'Network error: ' + String((probe.error && probe.error.message) || probe.error) };
     }
     if (probe.kind === 'ok-stream') {
-      return { id, status: 'ok', detail: '试调用成功（流式首包确认）' };
+      return { id, status: 'ok', reasoning: Boolean(probe.reasoning), detail: 'Verified (first streamed byte confirmed)' };
     }
     if (probe.kind === 'ok-no-stream') {
-      return { id, status: 'ok', detail: '端点返回 200（无流式数据）' };
+      return { id, status: 'ok', reasoning: false, detail: 'Endpoint returned 200 (no stream data)' };
     }
     if (probe.kind === 'http-error') {
       const hint = await extractErrorHint(probe.response);
       const map = {
-        401: '鉴权失败（401）——需要有效的 NVIDIA API Key',
-        403: '无权限（403）——当前密钥无权调用该模型',
-        404: '模型不可用（404）——端点不接受该模型',
-        429: '限流（429）——请求过于频繁或配额耗尽',
+        401: 'Auth failed (401) — valid One-Balance API Key required',
+        403: 'Forbidden (403) — invalid key or insufficient permissions',
+        404: 'Model unavailable (404) — endpoint rejected this model',
+        429: 'Rate limited (429) — too many requests or quota exhausted',
       };
       const known = map[probe.response.status];
-      return { id, status: 'fail', detail: (known || '调用失败（HTTP ' + probe.response.status + '）') + hint };
+      return { id, status: 'fail', detail: (known || 'Request failed (HTTP ' + probe.response.status + ')') + hint };
     }
     const abortFirst = probe.error && probe.error.name === 'AbortError';
-    return { id, status: 'fail', detail: abortFirst ? '首包超时（30 秒无响应）' : '网络错误：' + String((probe.error && probe.error.message) || probe.error) };
+    return { id, status: 'fail', detail: abortFirst ? 'First-byte timeout (' + Math.round(t1 / 1000) + 's)' : 'Network error: ' + String((probe.error && probe.error.message) || probe.error) };
   } catch (error) {
-    return { id, status: 'fail', detail: '网络错误：' + String((error && error.message) || error) };
+    return { id, status: 'fail', detail: 'Network error: ' + String((error && error.message) || error) };
   }
 }
 
-/** Read and parse a bounded JSON body; empty or malformed bodies yield {}. */
 async function readJsonBody(request) {
   const reader = request && request.body && request.body.getReader ? request.body.getReader() : undefined;
   if (!reader) return {};
@@ -493,7 +511,7 @@ async function readJsonBody(request) {
 }
 
 /** The credential reference this panel manages (matches the llm-pi-ai nvidia route). */
-const NVIDIA_KEY_REF = 'NVIDIA_API_KEY';
+const NVIDIA_KEY_REF = 'ONE_BALANCE_API_KEY';
 
 /* ───────────────────────────── NVIDIA 模型组（自愈式故障转移） ───────────────────────────── */
 
@@ -544,8 +562,8 @@ const groupUsage = createUsageRegistry({ retentionDays: 7, maxLogPerDay: 200, st
 
 /** 组运行参数（内存态，可被 setGroupConfig 覆盖）。 */
 const groupConfig = {
-  firstByteTimeoutMs: 15000,
-  firstTextTimeoutMs: 30000,
+  firstByteTimeoutMs: 30000,
+  firstTextTimeoutMs: 60000,
   preferredModel: '',
   autoRefreshMs: 300000,
   // 每个子请求的输出预算：这些 NVIDIA 模型原生支持 131072，8192 太容易写一半被截断。
@@ -589,10 +607,10 @@ let lastDetectedModels = [];
  * 让模型组在用户尚未「一键配置」时也能立即工作（自愈开箱即用）。
  */
 const AUTO_SEED_MODELS = [
-  { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', name: 'Nemotron 3.5 Lightning 30B', description: 'NVIDIA 官方轻量高速 MoE', inputModalities: ['text'] },
-  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Nemotron 3 Nano Omni 30B', description: 'NVIDIA 官方全模态模型', inputModalities: ['text', 'image'] },
-  { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B', description: 'NVIDIA 官方超大参数模型', inputModalities: ['text'] },
-  { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: 'DeepSeek 高速长上下文', inputModalities: ['text', 'image'] },
+  { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', name: 'Nemotron 3.5 Lightning 30B', description: 'NVIDIA lightweight fast MoE', inputModalities: ['text'] },
+  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Nemotron 3 Nano Omni 30B', description: 'NVIDIA omni-modal model', inputModalities: ['text', 'image'] },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b', name: 'Nemotron 3 Ultra 550B', description: 'NVIDIA ultra-large model', inputModalities: ['text'] },
+  { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: 'DeepSeek fast long-context model', inputModalities: ['text', 'image'] },
 ];
 
 /**
@@ -612,7 +630,7 @@ function normalizeGroupMembers(list) {
     id: String(m.id || ''),
     name: String(m.name || m.id || ''),
     description: String(m.description || ''),
-    inputModalities: Array.isArray(m.input) ? m.input : (Array.isArray(m.inputModalities) ? m.inputModalities : (/vision|vl|omni|diffusion|image/i.test(String(m.id || '')) ? ['text', 'image'] : ['text'])),
+    inputModalities: Array.isArray(m.input) ? m.input : (Array.isArray(m.inputModalities) ? m.inputModalities : (inferVision(m.id) ? ['text', 'image'] : ['text'])),
     // 组成员也不再用「未知即 128K」：优先上游值/推断值，再没有就留 null（不虚假声明）。
     contextWindow: Number.isFinite(m.contextWindow) ? m.contextWindow : (Number.isFinite(m.upstreamCtx) ? m.upstreamCtx : inferContextWindow(m.id)),
     maxTokens: Number.isFinite(m.maxTokens) ? m.maxTokens : null,
@@ -642,8 +660,8 @@ async function readNvidiaConfigModels(ctx) {
     const llmEntry = entries.find(isLlmPiAiEntry);
     if (llmEntry) llmHit = { entry: llmEntry, override: llmEntry.options && llmEntry.options.config };
   }
-  const nvidia = llmHit && llmHit.override && llmHit.override.providers && llmHit.override.providers.nvidia;
-  const models = nvidia && Array.isArray(nvidia.models) ? nvidia.models : [];
+  const provider = llmHit?.override?.providers?.['one-balance-nvidia'];
+  const models = provider && Array.isArray(provider.models) ? provider.models : [];
   return models.map((m) => {
     const declared = Number.isFinite(m.contextWindow) ? m.contextWindow : (Number.isFinite(m.context) ? m.context : null);
     // 旧版「一键配置」把所有模型写成 131072；这类遗留值按模型族自愈为更合理的窗口，
@@ -708,7 +726,7 @@ function appendGroupEvent(ctx, sessionId, type, data) {
 }
 
 /** 没有 Key / 凭据失效时给出的统一可读提示。 */
-const NO_KEY_MESSAGE = 'NVIDIA API Key 未配置或已失效，请在 NVIDIA 模型面板顶部保存 Key 后重试。';
+const NO_KEY_MESSAGE = 'One-Balance API Key is not configured or invalid. Please save your key at the top of the NVIDIA Models panel and retry.';
 
 /**
  * 包装 llm.stream：把上游的「缺凭据 / 401 / 403」错误翻译成带 NO_API_KEY 码的
@@ -759,15 +777,17 @@ function streamChildWithFriendlyKeyErrors(llm, childOptions) {
 function buildGroupAdapter(ctx, llm) {
   return createGroupAdapter({
     groupId: 'nvidia-group',
-    groupName: 'NVIDIA 模型组',
+    groupName: 'NVIDIA Group',
+    childProvider: 'one-balance-nvidia',
     getMembers: async () => {
       const members = await resolveGroupMembers(ctx);
       return members;
     },
-    // 用注入到的 llm 服务实例直接调用（外层 ctx 未声明注入 llm，不能在请求时访问 ctx.llm）。
-    // 同时把「没有 Key / 凭据失效」的上游错误翻译成可读提示——这种错误对所有成员都一样，
-    // 由 group.js 识别为致命错误直接停止故障转移，避免无谓地逐个重试。
-    streamChild: (childOptions) => streamChildWithFriendlyKeyErrors(llm, childOptions),
+    streamChild: (childOptions) => {
+      const m = String((childOptions && childOptions.model) || '');
+      const normalized = m && !m.startsWith('custom-nvidia/') ? 'custom-nvidia/' + m : m;
+      return streamChildWithFriendlyKeyErrors(llm, normalized ? { ...childOptions, model: normalized } : childOptions);
+    },
     health: groupHealth,
     firstByteTimeoutMs: () => groupConfig.firstByteTimeoutMs,
     firstTextTimeoutMs: () => groupConfig.firstTextTimeoutMs,
@@ -908,16 +928,16 @@ async function probeGroup(ctx) {
   const out = [];
   for (const m of members) {
     groupHealth.recordProbeStart(m.id);
-    const probe = await probeStreaming(m.id, apiKey, 512, 8000);
+    const probe = await probeStreaming(m.id, apiKey, 512, 20000);
     if (probe.kind === 'ok-stream' || probe.kind === 'ok-no-stream') {
       groupHealth.recordSuccess(m.id, null);
       out.push({ id: m.id, status: 'ok' });
     } else {
       const detail = probe.kind === 'http-error'
-        ? '调用失败（HTTP ' + probe.response.status + '）'
+        ? 'Request failed (HTTP ' + probe.response.status + ')'
         : (probe.error && probe.error.name === 'AbortError'
-          ? '首包超时（8 秒无响应）'
-          : '网络错误：' + String((probe.error && probe.error.message) || probe.error));
+          ? 'First-byte timeout (20s)'
+          : 'Network error: ' + String((probe.error && probe.error.message) || probe.error));
       groupHealth.recordFailure(m.id, { message: detail });
       out.push({ id: m.id, status: 'fail', detail });
     }
@@ -938,11 +958,11 @@ function createNvidiaModelsRoute(ctx) {
       let result;
       // 需要 Key 的 action 在没有配置 Key 时统一早退，给出一致的可读提示。
       // keyStatus/setKey/clearKey/resetGroup/resetUsage/checkUpdate 不拦（它们本就用于修复无 Key 状态）。
-      const NEED_KEY_ACTIONS = new Set(['detect', 'test', 'configure', 'probeGroup', 'groupStatus', 'dockStatus', 'usageStats']);
+      const NEED_KEY_ACTIONS = new Set(['test', 'configure', 'probeGroup', 'groupStatus', 'dockStatus', 'usageStats']);
       if (NEED_KEY_ACTIONS.has(action) && !(await hasNvidiaKey(ctx))) {
-        result = { ok: false, code: 'NO_API_KEY', message: '未配置 NVIDIA API Key，请先在面板上方保存后再继续。' };
+        result = { ok: false, code: 'NO_API_KEY', message: 'One-Balance API Key is not configured. Please save your key at the top of the panel first.' };
       } else if (action === 'test' && typeof body.model === 'string' && body.model) {
-        result = await testNvidiaModel(body.model);
+        result = await testNvidiaModel(body.model, Number(body.timeoutMs));
       } else if (action === 'keyStatus') {
         const info = await withCredentials(ctx, (credentials) => credentials.describe(NVIDIA_KEY_REF));
         result = info && typeof info === 'object'
@@ -955,9 +975,9 @@ function createNvidiaModelsRoute(ctx) {
           return credentials.describe(NVIDIA_KEY_REF);
         });
         if (!saved || typeof saved !== 'object') {
-          result = { saved: false, error: '凭据服务不可用，无法保存' };
+          result = { saved: false, error: 'Credentials service unavailable; cannot save' };
         } else if (!saved.configured) {
-          result = { saved: false, error: '保存后校验未通过（凭据存储未确认写入）' };
+          result = { saved: false, error: 'Verification failed after saving (credential store did not confirm write)' };
         } else {
           result = { saved: true, source: saved.source || 'stored' };
         }
@@ -968,7 +988,7 @@ function createNvidiaModelsRoute(ctx) {
         });
         result = cleared && typeof cleared === 'object' && !cleared.configured
           ? { cleared: true }
-          : { cleared: false, error: '清除失败或凭据服务不可用' };
+          : { cleared: false, error: 'Failed to clear or credentials service unavailable' };
       } else if (action === 'configure') {
         result = await configureNvidiaModels(ctx, body.results);
       } else if (action === 'groupStatus') {
@@ -1026,7 +1046,7 @@ function createNvidiaModelsRoute(ctx) {
 }
 
 /** Command: write the NVIDIA model list into the llm-pi-ai nvidia provider. */
-const GITHUB_REPO = 'windxxf/dsh-nvidia-models-panel';
+const GITHUB_REPO = 'akincansenol/dsh-nvidia-models-panel';
 const GITHUB_RELEASES_URL = 'https://github.com/' + GITHUB_REPO + '/releases';
 
 /**
@@ -1076,10 +1096,10 @@ async function checkUpdate(ctx) {
   const latestTag = latestVersion ? ('v' + latestVersion.replace(/^v/, '')) : null;
   const hasUpdate = Boolean(currentVersion && latestVersion && semverGt(latestVersion, currentVersion));
   const message = hasUpdate
-    ? ('发现新版本 ' + latestTag + '，当前 ' + currentVersion)
+    ? ('New version ' + latestTag + ' available (current ' + currentVersion + ')')
     : (!reachable
-      ? '检查失败：暂时无法连接 GitHub（网络问题），请稍后重试'
-      : '已是最新版本');
+      ? 'Check failed: cannot reach GitHub, please retry later'
+      : 'Up to date');
   return {
     ok: true,
     currentVersion,
@@ -1149,22 +1169,22 @@ export function apply(ctx) {
   // NOT the plugin context — so both handlers close over the plugin ctx instead.
   disposers.push(ctx.commands.register({
     name: 'nvidia-models-detect',
-    title: '检测 NVIDIA 可用模型',
-    description: '实时查询 NVIDIA NIM API，列出当前可用模型及简介',
+    title: 'Detect NVIDIA Models',
+    description: 'Query NVIDIA NIM API and list available models with descriptions',
     handler: async () => {
       const result = await detectNvidiaModels();
       const head = result.source === 'live'
-        ? '实时检测到 ' + result.count + ' 个可用模型（来自 NVIDIA API）：'
-        : 'NVIDIA API 不可达（' + result.reason + '），以下为内置目录：';
-      const list = result.models.map((m) => '- ' + m.name + ' (' + m.id + ')：' + m.description).join('\n');
-      return { kind: 'success', text: head + '\n\n' + list + '\n\n运行 /nvidia-models-configure 可将模型写入 llm-pi-ai 的 nvidia 供应商。' };
+        ? 'Detected ' + result.count + ' models live from NVIDIA API:'
+        : 'NVIDIA API unreachable (' + result.reason + '), showing built-in catalog:';
+      const list = result.models.map((m) => '- ' + m.name + ' (' + m.id + '): ' + m.description).join('\n');
+      return { kind: 'success', text: head + '\n\n' + list + '\n\nRun /nvidia-models-configure to write models to the one-balance-nvidia provider.' };
     },
   }));
 
   disposers.push(ctx.commands.register({
     name: 'nvidia-models-configure',
-    title: '配置 NVIDIA 模型到设置',
-    description: '把检测到的模型批量写入 llm-pi-ai 的 nvidia 供应商模型列表',
+    title: 'Configure NVIDIA Models',
+    description: 'Write detected models into the llm-pi-ai one-balance-nvidia provider config',
     handler: async () => {
       const result = await configureNvidiaModels(ctx);
       return result.ok
@@ -1173,9 +1193,7 @@ export function apply(ctx) {
     },
   }));
 
-  // Install the credential-resolver closure: stored key first (it outranks the
-  // environment by design), then the plain environment variable.
-  resolveKeyFromContext = async () => {
+  let resolveKeyFromContext = async () => {
     try {
       const resolved = await new Promise((done) => {
         ctx.inject(['credentials'], (scoped) => {
@@ -1183,7 +1201,7 @@ export function apply(ctx) {
             done((async () => {
               const credentials = scoped.credentials;
               try {
-                const hit = await credentials.resolve('NVIDIA_API_KEY');
+                const hit = await credentials.resolve('ONE_BALANCE_API_KEY');
                 if (hit && typeof hit.value === 'string' && hit.value.trim()) return hit.value.trim();
               } catch {
                 // The reference form may be rejected; fall through to env.
@@ -1199,7 +1217,7 @@ export function apply(ctx) {
     } catch {
       // Credential seam unavailable; env fallback below.
     }
-    const fromEnv = process.env.NVIDIA_API_KEY;
+    const fromEnv = process.env.ONE_BALANCE_API_KEY;
     return fromEnv && fromEnv.trim() ? fromEnv.trim() : '';
   };
 
