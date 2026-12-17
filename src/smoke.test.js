@@ -22,15 +22,21 @@ function makeCtx(opts = {}) {
     { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', name: 'L', description: 'd', input: ['text'], contextWindow: 131072, maxTokens: 8192 },
     { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'D', description: 'd2', input: ['text', 'image'] },
   ];
+  const providerCfg = { apiKeyEnv: 'ONE_BALANCE_API_KEY', models: nvidiaModels };
+  if (opts.baseURL !== null) {
+    providerCfg.baseURL = opts.baseURL || 'https://gateway.example.com/api/compat';
+  }
+  const entriesList = opts.omitLlmEntry ? [{ id: 'other-plugin', options: { id: 'other', config: { secret: 'never-leak' } } }] : [];
   const llmEntry = {
     id: 'llm-pi-ai',
-    options: { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: { 'one-balance-nvidia': { apiKeyEnv: 'ONE_BALANCE_API_KEY', models: nvidiaModels } } } },
+    options: { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: { 'one-balance-nvidia': providerCfg } } },
   };
+  if (!opts.omitLlmEntry) entriesList.push(llmEntry);
   const services = {
     commands: { register(desc) { registered.commands.push(desc); return () => {}; } },
     configEditor: {
-      entries() { return [llmEntry]; },
-      configuration() { return [{ entry: llmEntry, override: llmEntry.options.config }]; },
+      entries() { return entriesList; },
+      configuration() { return opts.omitLlmEntry ? [] : [{ entry: llmEntry, override: llmEntry.options.config }]; },
       async edit(entry, fn) { entry.options.config = fn(entry.options.config, entry.options.config); },
     },
     connection: { fetch: { register(route, label) { registered.routes.push({ route, label }); return () => {}; } } },
@@ -323,4 +329,100 @@ test('apply() clears stale health so previously-cooled members are retried', asy
   const mAfter = after.members.find((m) => m.id === 'nvidia/nemotron-3.5-lightning-30b-a3b');
   assert.equal(mAfter.failCount, 0);
   assert.equal(mAfter.cooldownRemainingMs, 0);
+});
+
+test('detect, baseUrlStatus/setBaseUrl, setKey validation, test probe, and configure end-to-end', async () => {
+  const mk = (obj) => ({ body: { getReader() { let done = false; const b = new TextEncoder().encode(JSON.stringify(obj)); return { async read() { if (done) return { done: true }; done = true; return { done: false, value: b }; }, async cancel() {} }; } } });
+  const prevFetch = globalThis.fetch;
+  const prevEnvUrl = process.env.ONE_BALANCE_BASE_URL;
+  delete process.env.ONE_BALANCE_BASE_URL;
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/v1/models')) {
+        return new Response(JSON.stringify({
+          data: [
+            { id: 'deepseek-ai/deepseek-v4.1-flash', context_window: 1048576 },
+            { id: 'mistralai/mistral-7b-instruct-v0.3' },
+            { id: 'nvidia/nv-embedqa-e5-v5' },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u === 'https://gw.example.com/api/compat/chat/completions') {
+        const parsed = JSON.parse(init.body);
+        const chunk = parsed.model.includes('deepseek')
+          ? 'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n'
+          : 'data: {"choices":[{"delta":{"content":"pong"}}]}\n\n';
+        return new Response(chunk, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const mc = makeCtx({ baseURL: null });
+    const dispose = plugin.apply(mc.ctx);
+    const route = mc.registered.routes[0].route;
+
+    const detected = await (await route.fetch(mk({ action: 'detect' }))).json();
+    assert.equal(detected.ok, true);
+    assert.equal(detected.source, 'live');
+    assert.equal(detected.count, 3);
+    assert.equal(detected.models[0].name, 'deepseek-v4.1-flash');
+
+    const st0 = await (await route.fetch(mk({ action: 'baseUrlStatus' }))).json();
+    assert.equal(st0.configured, false);
+    const failNoUrl = await (await route.fetch(mk({ action: 'test', model: 'mistralai/mistral-7b-instruct-v0.3' }))).json();
+    assert.equal(failNoUrl.status, 'fail');
+    assert.match(failNoUrl.detail, /Base URL is not configured/);
+
+    const badUrl = await (await route.fetch(mk({ action: 'setBaseUrl', baseUrl: 'http://gw.example.com/api/compat' }))).json();
+    assert.equal(badUrl.saved, false);
+    const badKey = await (await route.fetch(mk({ action: 'setKey', key: 'abc\ndef' }))).json();
+    assert.equal(badKey.saved, false);
+
+    mc.services.configEditor.entries()[0].options.config.providers['one-balance-nvidia'].baseUrl = 'https://legacy.example.com/v1';
+    const goodUrl = await (await route.fetch(mk({ action: 'setBaseUrl', baseUrl: 'https://gw.example.com/api/compat/' }))).json();
+    assert.equal(goodUrl.saved, true);
+    assert.equal(goodUrl.url, 'https://gw.example.com/api/compat');
+
+    const probeThink = await (await route.fetch(mk({ action: 'test', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 120000 }))).json();
+    assert.equal(probeThink.status, 'ok');
+    assert.equal(probeThink.reasoning, true);
+    const probeStd = await (await route.fetch(mk({ action: 'test', model: 'mistralai/mistral-7b-instruct-v0.3', timeoutMs: 30000 }))).json();
+    assert.equal(probeStd.status, 'ok');
+    assert.equal(probeStd.reasoning, false);
+
+    const cfgRes = await (await route.fetch(mk({
+      action: 'configure',
+      results: {
+        'deepseek-ai/deepseek-v4.1-flash': { status: 'ok', reasoning: true },
+        'mistralai/mistral-7b-instruct-v0.3': { status: 'ok', reasoning: true },
+        'nvidia/nv-embedqa-e5-v5': 'unavailable',
+      },
+    }))).json();
+    assert.equal(cfgRes.ok, true);
+    const writtenProvider = mc.services.configEditor.entries()[0].options.config.providers['one-balance-nvidia'];
+    assert.equal(writtenProvider.baseURL, 'https://gw.example.com/api/compat');
+    assert.equal('baseUrl' in writtenProvider, false);
+    assert.equal(writtenProvider.models.length, 2);
+    const mistralWritten = writtenProvider.models.find((m) => m.id === 'custom-nvidia/mistralai/mistral-7b-instruct-v0.3');
+    assert.equal(mistralWritten.reasoning, true);
+    assert.equal(mistralWritten.maxTokens, 16384);
+    const dsWritten = writtenProvider.models.find((m) => m.id === 'custom-nvidia/deepseek-ai/deepseek-v4.1-flash');
+    assert.equal(dsWritten.maxTokens, 32768);
+    dispose();
+
+    const mcMissing = makeCtx({ omitLlmEntry: true });
+    const disposeMissing = plugin.apply(mcMissing.ctx);
+    const routeMissing = mcMissing.registered.routes[0].route;
+    const missingRes = await (await routeMissing.fetch(mk({ action: 'configure' }))).json();
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.error.includes('Diagnostics:'), false);
+    assert.equal(missingRes.error.includes('other-plugin'), false);
+    disposeMissing();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevEnvUrl !== undefined) process.env.ONE_BALANCE_BASE_URL = prevEnvUrl;
+    else delete process.env.ONE_BALANCE_BASE_URL;
+  }
 });

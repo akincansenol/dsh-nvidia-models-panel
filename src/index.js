@@ -18,8 +18,49 @@ export const inject = ['commands', 'configEditor'];
 
 /** NVIDIA NIM public endpoints (model list is anonymous-readable; completions need a key). */
 const NIM_MODELS_URL = 'https://integrate.api.nvidia.com/v1/models';
-const ONE_BALANCE_BASE_URL = (process.env.ONE_BALANCE_BASE_URL || 'https://one-balance.eplani.com.tr/api/compat').replace(/\/+$/, '');
-const ONE_BALANCE_COMPLETIONS_URL = ONE_BALANCE_BASE_URL + '/chat/completions';
+
+export function validateBaseUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, error: 'Base URL is required' };
+  }
+  const s = raw.trim();
+  if (s.length > 512 || /[\r\n\t\x00]/.test(s)) {
+    return { ok: false, error: 'Base URL contains invalid characters or exceeds 512 chars' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { ok: false, error: 'Base URL must be a valid URL (e.g. https://<your-worker>/api/compat)' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Base URL must not embed credentials' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'Base URL must not contain query parameters or fragments' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    return { ok: false, error: 'Base URL must use https:// (http:// is allowed only for localhost/127.0.0.1)' };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, url: parsed.origin + cleanPath };
+}
+
+export function validateApiKey(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, error: 'API Key cannot be empty' };
+  }
+  const key = raw.trim();
+  if (key.length > 512) {
+    return { ok: false, error: 'API Key exceeds maximum length (512 characters)' };
+  }
+  if (/[\r\n\t\x00\s]/.test(key)) {
+    return { ok: false, error: 'API Key must not contain whitespace or control characters' };
+  }
+  return { ok: true, key };
+}
 
 /**
  * 旧版「一键配置」给所有模型硬编码的上下文窗口（131072 = 128K）。
@@ -62,7 +103,7 @@ export function inferVision(id) {
 
 export function inferMaxTokens(id, upstreamMax) {
   if (Number.isFinite(upstreamMax) && upstreamMax > 0) return Math.round(upstreamMax);
-  return Math.max(groupConfig.maxTokens, inferReasoning(id) ? 32768 : 16384);
+  return inferReasoning(id) ? Math.max(32768, groupConfig.maxTokens) : 16384;
 }
 
 export function inferContextWindow(id, upstreamCtx) {
@@ -181,6 +222,93 @@ function withConfigEditor(ctx, operation) {
 
 const LLM_PLUGIN_NAME = '@deepseek-ai/dsh-llm-pi-ai';
 
+function findLlmPiAiHit(configEditor) {
+  let entries;
+  try { entries = configEditor.entries(); } catch { return { entries: null, llmEntry: null, override: null }; }
+  if (!Array.isArray(entries)) return { entries: null, llmEntry: null, override: null };
+  let configs = [];
+  try { configs = typeof configEditor.configuration === 'function' ? configEditor.configuration() : []; } catch { configs = []; }
+  let llmEntry = entries.find(isLlmPiAiEntry) || null;
+  let override = llmEntry && llmEntry.options ? llmEntry.options.config : null;
+  if (Array.isArray(configs)) {
+    const cfgHit = configs.find((c) => isLlmPiAiEntry(c) || isLlmPiAiEntry(c && c.entry));
+    if (cfgHit) {
+      if (!llmEntry) llmEntry = cfgHit.entry || cfgHit;
+      if (cfgHit.override) override = cfgHit.override;
+    }
+  }
+  return { entries, llmEntry, override };
+}
+
+async function resolveBaseUrlInfo(ctx) {
+  const configEditor = await withConfigEditor(ctx, (editor) => editor);
+  if (configEditor) {
+    const { override } = findLlmPiAiHit(configEditor);
+    const providers = (override && override.providers) || {};
+    const ownRaw = providers['one-balance-nvidia'] && (providers['one-balance-nvidia'].baseURL || providers['one-balance-nvidia'].baseUrl);
+    if (typeof ownRaw === 'string' && ownRaw.trim()) {
+      const v = validateBaseUrl(ownRaw);
+      if (v.ok) return { configured: true, url: v.url, source: 'config', writable: true };
+    }
+    const envRawFirst = process.env.ONE_BALANCE_BASE_URL;
+    if (typeof envRawFirst === 'string' && envRawFirst.trim()) {
+      const v = validateBaseUrl(envRawFirst);
+      if (v.ok) return { configured: true, url: v.url, source: 'env', writable: true };
+    }
+    const siblingRaw = providers['one-balance'] && (providers['one-balance'].baseURL || providers['one-balance'].baseUrl);
+    if (typeof siblingRaw === 'string' && siblingRaw.trim()) {
+      const v = validateBaseUrl(siblingRaw);
+      if (v.ok) return { configured: true, url: v.url, source: 'one-balance', writable: true };
+    }
+    return { configured: false, url: '', source: null, writable: true };
+  }
+  const envRaw = process.env.ONE_BALANCE_BASE_URL;
+  if (typeof envRaw === 'string' && envRaw.trim()) {
+    const v = validateBaseUrl(envRaw);
+    if (v.ok) return { configured: true, url: v.url, source: 'env', writable: false };
+  }
+  return { configured: false, url: '', source: null, writable: false };
+}
+
+async function resolveBaseUrl(ctx) {
+  const info = await resolveBaseUrlInfo(ctx);
+  return info.configured ? info.url : '';
+}
+
+async function saveBaseUrlToConfig(ctx, rawUrl) {
+  const check = validateBaseUrl(rawUrl);
+  if (!check.ok) return { saved: false, error: check.error };
+  const configEditor = await withConfigEditor(ctx, (editor) => editor);
+  if (!configEditor) return { saved: false, error: 'configEditor service unavailable; cannot save Base URL' };
+  const { entries, llmEntry } = findLlmPiAiHit(configEditor);
+  if (!entries || !llmEntry) {
+    return { saved: false, error: 'llm-pi-ai config entry not found; verify @deepseek-ai/dsh-llm-pi-ai is enabled' };
+  }
+  try {
+    await configEditor.edit(llmEntry, (current, inherited) => {
+      const base = { ...(inherited || {}), ...(current || {}) };
+      const baseProviders = base.providers || {};
+      const prev = baseProviders['one-balance-nvidia'] || {};
+      const { baseUrl: _legacyBaseUrl, ...cleanPrev } = prev;
+      return {
+        ...base,
+        providers: {
+          ...baseProviders,
+          'one-balance-nvidia': {
+            ...cleanPrev,
+            api: cleanPrev.api || 'openai-completions',
+            apiKeyEnv: 'ONE_BALANCE_API_KEY',
+            baseURL: check.url,
+          },
+        },
+      };
+    });
+    return { saved: true, url: check.url, source: 'config' };
+  } catch (error) {
+    return { saved: false, error: 'Failed to write Base URL: ' + String((error && error.message) || error) };
+  }
+}
+
 /**
  * configEditor.entries() yields Loader Entry objects, so the plugin identity
  * lives at entry.options.id / entry.options.name (see dsh-config-editor
@@ -283,9 +411,17 @@ async function configureNvidiaModels(ctx, probeResults) {
     }
   }
   if (!llmEntry) {
+    try { console.warn('[nvidia-models-panel] llm-pi-ai config entry not found:', JSON.stringify(describeEntries(entries))); } catch {}
     return {
       ok: false,
-      error: 'llm-pi-ai config entry not found (' + entries.length + ' entries). Diagnostics: ' + JSON.stringify(describeEntries(entries)).slice(0, 900),
+      error: 'llm-pi-ai config entry not found (' + entries.length + ' entries checked). Verify @deepseek-ai/dsh-llm-pi-ai is enabled.',
+    };
+  }
+  const activeBaseUrl = await resolveBaseUrl(ctx);
+  if (!activeBaseUrl) {
+    return {
+      ok: false,
+      error: 'One-Balance Base URL is not configured. Save your Base URL in the panel (e.g. https://<your-worker>/api/compat) or set ONE_BALANCE_BASE_URL.',
     };
   }
   let existingCount = 0;
@@ -310,15 +446,16 @@ async function configureNvidiaModels(ctx, probeResults) {
       const base = { ...(inherited || {}), ...(current || {}) };
       const baseProviders = base.providers || {};
       const baseOneBalanceNvidia = baseProviders['one-balance-nvidia'] || {};
+      const { baseUrl: _legacyBaseUrl, ...cleanOneBalanceNvidia } = baseOneBalanceNvidia;
       return {
         ...base,
         providers: {
           ...baseProviders,
           'one-balance-nvidia': {
-            ...baseOneBalanceNvidia,
-            api: baseOneBalanceNvidia.api || 'openai-completions',
+            ...cleanOneBalanceNvidia,
+            api: cleanOneBalanceNvidia.api || 'openai-completions',
             apiKeyEnv: 'ONE_BALANCE_API_KEY',
-            baseUrl: ONE_BALANCE_BASE_URL,
+            baseURL: activeBaseUrl,
             models: nextModels,
           },
         },
@@ -352,7 +489,7 @@ async function detectNvidiaModels() {
     }
     const models = raw.map((m) => ({
       id: String(m.id || ''),
-      name: formatModelName(String(m.id || '')),
+      name: String(m.id || '').split('/').pop() || String(m.id || ''),
       description: describeModel(String(m.id || '')),
       upstreamCtx: (Number.isFinite(m.context_window) && m.context_window > 0)
         ? m.context_window
@@ -370,13 +507,13 @@ async function detectNvidiaModels() {
   }
 }
 
-async function probeStreaming(id, apiKey, maxTokens, timeoutMs) {
+async function probeStreaming(completionsUrl, id, apiKey, maxTokens, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers = { 'content-type': 'application/json', accept: 'text/event-stream' };
     if (apiKey) headers.authorization = 'Bearer ' + apiKey;
-    const response = await fetch(ONE_BALANCE_COMPLETIONS_URL, {
+    const response = await fetch(completionsUrl, {
       method: 'POST',
       headers,
       signal: controller.signal,
@@ -434,18 +571,23 @@ async function extractErrorHint(response) {
   }
 }
 
-async function testNvidiaModel(id, customTimeoutMs) {
+async function testNvidiaModel(ctx, id, customTimeoutMs) {
   const t1 = Number.isFinite(customTimeoutMs) && customTimeoutMs >= 5000 ? Math.min(180000, Math.round(customTimeoutMs)) : 60000;
   const t2 = Math.min(180000, Math.max(90000, Math.round(t1 * 1.5)));
   if (isNonChatModel(id)) {
     return { id, status: 'skip', detail: 'Non-chat model (embed/rerank/etc.), skipped' };
   }
+  const baseUrl = await resolveBaseUrl(ctx);
+  if (!baseUrl) {
+    return { id, status: 'fail', detail: 'One-Balance Base URL is not configured; save it at the top of the panel first' };
+  }
+  const completionsUrl = baseUrl + '/chat/completions';
   try {
     const apiKey = await resolveKeyFromContext();
-    let probe = await probeStreaming(id, apiKey, 1024, t1);
+    let probe = await probeStreaming(completionsUrl, id, apiKey, 1024, t1);
     if (probe.kind === 'http-error' && (probe.response.status === 400 || probe.response.status === 422)) {
       const firstHint = await extractErrorHint(probe.response);
-      probe = await probeStreaming(id, apiKey, 8192, t2);
+      probe = await probeStreaming(completionsUrl, id, apiKey, 8192, t2);
       if (probe.kind === 'ok-stream' || probe.kind === 'ok-no-stream') {
         return { id, status: 'ok', reasoning: Boolean(probe.reasoning), detail: 'Verified (higher output budget required)' };
       }
@@ -923,12 +1065,17 @@ async function dockStatusSnapshot(ctx, sessionId) {
 
 /** 探测所有成员（用现有 probeStreaming 快速首包探测），刷新健康表。 */
 async function probeGroup(ctx) {
+  const baseUrl = await resolveBaseUrl(ctx);
+  if (!baseUrl) {
+    return { ok: false, code: 'NO_BASE_URL', message: 'One-Balance Base URL is not configured. Please save your Base URL at the top of the panel first.' };
+  }
+  const completionsUrl = baseUrl + '/chat/completions';
   const members = (await resolveGroupMembers(ctx)) || [];
   const apiKey = await resolveKeyFromContext();
   const out = [];
   for (const m of members) {
     groupHealth.recordProbeStart(m.id);
-    const probe = await probeStreaming(m.id, apiKey, 512, 20000);
+    const probe = await probeStreaming(completionsUrl, m.id, apiKey, 512, 20000);
     if (probe.kind === 'ok-stream' || probe.kind === 'ok-no-stream') {
       groupHealth.recordSuccess(m.id, null);
       out.push({ id: m.id, status: 'ok' });
@@ -962,24 +1109,32 @@ function createNvidiaModelsRoute(ctx) {
       if (NEED_KEY_ACTIONS.has(action) && !(await hasNvidiaKey(ctx))) {
         result = { ok: false, code: 'NO_API_KEY', message: 'One-Balance API Key is not configured. Please save your key at the top of the panel first.' };
       } else if (action === 'test' && typeof body.model === 'string' && body.model) {
-        result = await testNvidiaModel(body.model, Number(body.timeoutMs));
+        result = await testNvidiaModel(ctx, body.model, Number(body.timeoutMs));
+      } else if (action === 'baseUrlStatus') {
+        result = await resolveBaseUrlInfo(ctx);
+      } else if (action === 'setBaseUrl') {
+        result = await saveBaseUrlToConfig(ctx, body && body.baseUrl);
       } else if (action === 'keyStatus') {
         const info = await withCredentials(ctx, (credentials) => credentials.describe(NVIDIA_KEY_REF));
         result = info && typeof info === 'object'
           ? { configured: Boolean(info.configured), source: info.source || null, writable: info.writable !== false }
           : { configured: false, source: null, writable: false, unavailable: true };
-      } else if (action === 'setKey' && typeof body.key === 'string' && body.key.trim()) {
-        const key = body.key.trim();
-        const saved = await withCredentials(ctx, async (credentials) => {
-          await credentials.set(NVIDIA_KEY_REF, key);
-          return credentials.describe(NVIDIA_KEY_REF);
-        });
-        if (!saved || typeof saved !== 'object') {
-          result = { saved: false, error: 'Credentials service unavailable; cannot save' };
-        } else if (!saved.configured) {
-          result = { saved: false, error: 'Verification failed after saving (credential store did not confirm write)' };
+      } else if (action === 'setKey') {
+        const validated = validateApiKey(body && body.key);
+        if (!validated.ok) {
+          result = { saved: false, error: validated.error };
         } else {
-          result = { saved: true, source: saved.source || 'stored' };
+          const saved = await withCredentials(ctx, async (credentials) => {
+            await credentials.set(NVIDIA_KEY_REF, validated.key);
+            return credentials.describe(NVIDIA_KEY_REF);
+          });
+          if (!saved || typeof saved !== 'object') {
+            result = { saved: false, error: 'Credentials service unavailable; cannot save' };
+          } else if (!saved.configured) {
+            result = { saved: false, error: 'Verification failed after saving (credential store did not confirm write)' };
+          } else {
+            result = { saved: true, source: saved.source || 'stored' };
+          }
         }
       } else if (action === 'clearKey') {
         const cleared = await withCredentials(ctx, async (credentials) => {

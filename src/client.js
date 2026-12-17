@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
       el.__nmApplying = false;
     }
     function nmWatchStyle(el, props) {
-      if (!el || typeof MutationObserver === 'undefined') return;
+      if (!el || typeof MutationObserver === 'undefined') return null;
       try {
         var mo = new MutationObserver(function () {
           if (el.__nmApplying) return;
@@ -29,7 +29,10 @@ window.__ModuleLoader__.load({
           if (need) nmApplyImportant(el, props);
         });
         mo.observe(el, { attributes: true, attributeFilter: ['style'] });
-      } catch (e) {}
+        return mo;
+      } catch (e) {
+        return null;
+      }
     }
     var NM_WRAP_PROPS = {
       'flex': '1 1 200px',
@@ -66,16 +69,17 @@ window.__ModuleLoader__.load({
       'font-family': 'inherit',
       'box-sizing': 'border-box',
     };
-    function nmKeyWrapRef(el) {
-      if (!el) return;
-      nmApplyImportant(el, NM_WRAP_PROPS);
-      nmWatchStyle(el, NM_WRAP_PROPS);
+    var nmKeyWrapMo = null, nmKeyInputMo = null, nmUrlWrapMo = null, nmUrlInputMo = null;
+    function nmBindRef(el, props, prevMo) {
+      if (prevMo) { try { prevMo.disconnect(); } catch (e) {} }
+      if (!el) return null;
+      nmApplyImportant(el, props);
+      return nmWatchStyle(el, props);
     }
-    function nmKeyInputRef(el) {
-      if (!el) return;
-      nmApplyImportant(el, NM_INPUT_PROPS);
-      nmWatchStyle(el, NM_INPUT_PROPS);
-    }
+    function nmKeyWrapRef(el) { nmKeyWrapMo = nmBindRef(el, NM_WRAP_PROPS, nmKeyWrapMo); }
+    function nmKeyInputRef(el) { nmKeyInputMo = nmBindRef(el, NM_INPUT_PROPS, nmKeyInputMo); }
+    function nmUrlWrapRef(el) { nmUrlWrapMo = nmBindRef(el, NM_WRAP_PROPS, nmUrlWrapMo); }
+    function nmUrlInputRef(el) { nmUrlInputMo = nmBindRef(el, NM_INPUT_PROPS, nmUrlInputMo); }
 
     const BUILTIN_MODELS = [
       { id: 'nvidia/llama-3.1-nemotron-70b-instruct', name: 'Llama 3.1 Nemotron 70B', description: 'NVIDIA flagship reasoning model for complex reasoning, coding, and math', contextLength: 128000 },
@@ -301,7 +305,53 @@ window.__ModuleLoader__.load({
 
       const onClose = props && props.onClose;
 
-      // ---- API key management ----
+      // ---- Gateway Base URL & API key management ----
+      const [baseUrlInput, setBaseUrlInput] = useState('');
+      const [baseUrlStatus, setBaseUrlStatus] = useState(null);
+      const [baseUrlBusy, setBaseUrlBusy] = useState(false);
+      const [baseUrlMsg, setBaseUrlMsg] = useState('');
+
+      const refreshBaseUrlStatus = useCallback(async function () {
+        try {
+          const response = await fetch('/api/nvidia-models', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'baseUrlStatus' }),
+          });
+          if (!response.ok) return;
+          const data = await response.json();
+          setBaseUrlStatus(data);
+        } catch {}
+      }, []);
+
+      useEffect(function () { refreshBaseUrlStatus(); }, [refreshBaseUrlStatus]);
+
+      const saveBaseUrl = useCallback(async function () {
+        const raw = baseUrlInput.trim();
+        if (!raw) { setBaseUrlMsg('Please enter your One-Balance Base URL first'); return; }
+        setBaseUrlBusy(true);
+        setBaseUrlMsg('Saving Base URL…');
+        try {
+          const response = await fetch('/api/nvidia-models', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'setBaseUrl', baseUrl: raw }),
+          });
+          const data = await response.json();
+          if (data && data.saved) {
+            setBaseUrlInput('');
+            setBaseUrlMsg('Saved Base URL (' + data.url + ') to one-balance-nvidia provider config.');
+            await refreshBaseUrlStatus();
+          } else {
+            setBaseUrlMsg('Save failed: ' + ((data && data.error) || ('HTTP ' + response.status)));
+          }
+        } catch (error) {
+          setBaseUrlMsg('Save request failed: ' + String((error && error.message) || error));
+        } finally {
+          setBaseUrlBusy(false);
+        }
+      }, [baseUrlInput, refreshBaseUrlStatus]);
+
       const [keyInput, setKeyInput] = useState('');
       const [keyStatus, setKeyStatus] = useState(null);
       const [keyBusy, setKeyBusy] = useState(false);
@@ -385,6 +435,7 @@ window.__ModuleLoader__.load({
         setDetecting(true);
         setMessage('Querying NVIDIA API…');
         setResults({});
+        setForcedIds({});
         try {
           const response = await fetch('/api/nvidia-models', {
             method: 'POST',
@@ -421,7 +472,7 @@ window.__ModuleLoader__.load({
         const timeoutMs = o.timeoutMs;
         if (!o.keepExisting) setResults({});
         for (const id of queue) { finalResults[id] = { status: 'testing' }; setOne(id, { status: 'testing' }); }
-        setMessage('Verifying models (concurrency ' + VERIFY_CONCURRENCY + ', first-byte stream check)… 0/' + total);
+        setMessage('Verifying models (concurrency ' + concurrency + ', first-byte stream check)… 0/' + total);
 
         async function worker() {
           for (;;) {
@@ -439,7 +490,7 @@ window.__ModuleLoader__.load({
                 outcome = { status: 'fail', detail: 'Probe failed (HTTP ' + response.status + ')' };
               } else {
                 const data = await response.json();
-                outcome = { status: data.status, detail: data.detail };
+                outcome = typeof data.reasoning === 'boolean' ? { status: data.status, detail: data.detail, reasoning: data.reasoning } : { status: data.status, detail: data.detail };
               }
             } catch (error) {
               outcome = { status: 'fail', detail: 'Probe error: ' + String((error && error.message) || error) };
@@ -952,7 +1003,11 @@ window.__ModuleLoader__.load({
 
       // 未配置 Key：主操作按钮禁用、关键位置给出就地提示（凭据服务不可用时不做拦截）。
       const noKey = Boolean(keyStatus && !keyStatus.configured && !keyStatus.unavailable);
-      const keyHint = 'One-Balance API Key is not configured — paste and save it above before continuing.';
+      const noBaseUrl = Boolean(baseUrlStatus && !baseUrlStatus.configured);
+      const noCreds = noKey || noBaseUrl;
+      const keyHint = noBaseUrl
+        ? 'One-Balance Base URL is not configured — save your gateway URL above (or set ONE_BALANCE_BASE_URL) before probing.'
+        : 'One-Balance API Key is not configured — paste and save it above before continuing.';
 
       return h('div', {
         className: 'nvidia-models-panel',
@@ -1144,11 +1199,52 @@ window.__ModuleLoader__.load({
           ),
           h('p', { style: { margin: 0, fontSize: '11px', opacity: 0.65, lineHeight: 1.5 } },
             'Stored in Harness credentials under ONE_BALANCE_API_KEY (never written to config files or logs); active on next request.'),
-          noKey ? h('p', { style: { margin: 0, fontSize: '12px', lineHeight: 1.5, color: '#b8860b' } },
-            '⚠ Key not configured: Verification and Group failover require saving your One-Balance API Key above.') : null,
           keyMsg ? h('p', { style: { margin: 0, fontSize: '12px', lineHeight: 1.5 } }, keyMsg) : null,
+          h('div', { style: { borderTop: '1px solid rgba(128,128,128,0.2)', paddingTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: '12px', fontWeight: 600 } }, 'One-Balance Base URL'),
+              baseUrlStatus ? (baseUrlStatus.configured
+                ? h('span', { style: { fontSize: '11px', color: '#2e7d32', border: '1px solid #2e7d32', borderRadius: '4px', padding: '1px 6px', background: 'rgba(46,125,50,0.10)' } },
+                  'Configured' + (baseUrlStatus.source ? ' (' + baseUrlStatus.source + ')' : ''))
+                : h('span', { style: { fontSize: '11px', opacity: 0.6, border: '1px dashed rgba(128,128,128,0.5)', borderRadius: '4px', padding: '1px 6px' } }, 'Not configured')) : null,
+              baseUrlStatus && baseUrlStatus.configured && baseUrlStatus.url
+                ? h('span', { style: { fontSize: '11px', opacity: 0.7, fontFamily: 'monospace', wordBreak: 'break-all' } }, baseUrlStatus.url)
+                : null
+            ),
+            h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+              h('div', { ref: nmUrlWrapRef, className: 'nm-key-wrap' },
+                h('input', {
+                  type: 'url',
+                  className: 'nm-key-input',
+                  ref: nmUrlInputRef,
+                  value: baseUrlInput,
+                  onChange: function (e) { setBaseUrlInput(e.target.value); },
+                  placeholder: (baseUrlStatus && baseUrlStatus.url) ? baseUrlStatus.url : 'https://<your-worker>/api/compat',
+                  autoComplete: 'off',
+                })
+              ),
+              h('button', {
+                onClick: saveBaseUrl,
+                disabled: baseUrlBusy || !baseUrlInput.trim(),
+                style: {
+                  padding: '7px 14px',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  background: '#76B900',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '6px',
+                  cursor: (baseUrlBusy || !baseUrlInput.trim()) ? 'wait' : 'pointer',
+                  opacity: (baseUrlBusy || !baseUrlInput.trim()) ? 0.6 : 1,
+                },
+              }, 'Save URL')
+            ),
+            baseUrlMsg ? h('p', { style: { margin: 0, fontSize: '12px', lineHeight: 1.5 } }, baseUrlMsg) : null
+          ),
+          noCreds ? h('p', { style: { margin: 0, fontSize: '12px', lineHeight: 1.5, color: '#b8860b' } },
+            '⚠ ' + keyHint) : null,
         ),
-        noKey ? noKeyWarning(keyHint) : null,
+        noCreds ? noKeyWarning(keyHint) : null,
         tabBar,
         tab === 'models' ? h('div', {
           key: 'modelsPane',
@@ -1161,8 +1257,7 @@ window.__ModuleLoader__.load({
         },
           h('button', {
             onClick: detectModels,
-            disabled: detecting || verifying || noKey,
-            title: noKey ? keyHint : undefined,
+            disabled: detecting || verifying,
             style: {
               padding: '7px 14px',
               fontSize: '13px',
@@ -1171,14 +1266,14 @@ window.__ModuleLoader__.load({
               color: '#ffffff',
               border: 'none',
               borderRadius: '6px',
-              cursor: (detecting || verifying || noKey) ? 'not-allowed' : 'pointer',
-              opacity: (detecting || verifying || noKey) ? 0.6 : 1,
+              cursor: (detecting || verifying) ? 'not-allowed' : 'pointer',
+              opacity: (detecting || verifying) ? 0.6 : 1,
             },
           }, detecting ? 'Detecting…' : 'Detect Models'),
           h('button', {
             onClick: verifyAll,
-            disabled: detecting || verifying || models.length === 0 || noKey,
-            title: noKey ? keyHint : undefined,
+            disabled: detecting || verifying || models.length === 0 || noCreds,
+            title: noCreds ? keyHint : undefined,
             style: {
               padding: '7px 14px',
               fontSize: '13px',
@@ -1187,8 +1282,8 @@ window.__ModuleLoader__.load({
               color: '#ffffff',
               border: 'none',
               borderRadius: '6px',
-              cursor: (detecting || verifying || models.length === 0 || noKey) ? 'not-allowed' : 'pointer',
-              opacity: noKey ? 0.6 : 1,
+              cursor: (detecting || verifying || models.length === 0 || noCreds) ? 'not-allowed' : 'pointer',
+              opacity: noCreds ? 0.6 : 1,
             },
           }, verifying ? 'Verifying…' : 'Verify All'),
           verifying ? h('button', {
@@ -1206,7 +1301,7 @@ window.__ModuleLoader__.load({
           }, 'Stop') : null,
           (!verifying && models.some(function (m) { return results[m.id] && results[m.id].status === 'fail'; })) ? h('button', {
             onClick: verifyFailed,
-            disabled: detecting || configuring || noKey,
+            disabled: detecting || configuring || noCreds,
             title: 'Retry failed/timed-out models with 120s timeout and lower concurrency',
             style: {
               padding: '7px 14px',
@@ -1220,8 +1315,8 @@ window.__ModuleLoader__.load({
           }, 'Re-test Failed (120s)') : null,
           h('button', {
             onClick: configureModels,
-            disabled: configuring || detecting || verifying || noKey,
-            title: noKey ? keyHint : undefined,
+            disabled: configuring || detecting || verifying || noCreds,
+            title: noCreds ? keyHint : undefined,
             style: {
               padding: '7px 14px',
               fontSize: '13px',
@@ -1229,8 +1324,8 @@ window.__ModuleLoader__.load({
               color: 'inherit',
               border: '1px solid rgba(128,128,128,0.4)',
               borderRadius: '6px',
-              cursor: (configuring || detecting || verifying || noKey) ? 'not-allowed' : 'pointer',
-              opacity: (configuring || detecting || verifying || noKey) ? 0.6 : 1,
+              cursor: (configuring || detecting || verifying || noCreds) ? 'not-allowed' : 'pointer',
+              opacity: (configuring || detecting || verifying || noCreds) ? 0.6 : 1,
             },
           }, configuring ? 'Configuring…' : 'One-Click Configure')
         ),

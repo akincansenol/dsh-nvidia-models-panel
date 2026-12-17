@@ -47,5 +47,9 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "scripts": {
+    "check": "node --check src/index.js && node --check src/group.js && node --check src/usage.js && node --check src/client.js",
+    "test": "node --test"
   }
 }

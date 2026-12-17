@@ -2,7 +2,7 @@
 // Run: ELECTRON_RUN_AS_NODE=1 "<DSH_NODE_EXECUTABLE>" --test src/contextwindow.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inferContextWindow } from './index.js';
+import { inferContextWindow, inferReasoning, inferVision, inferMaxTokens, validateBaseUrl, validateApiKey } from './index.js';
 
 test('inferContextWindow: upstream value wins when reported', () => {
   assert.equal(inferContextWindow('deepseek-ai/deepseek-v4.1-flash', 1048576), 1048576);
@@ -31,4 +31,42 @@ test('inferContextWindow: other chat families get 256K', () => {
 test('inferContextWindow: unknown ids fall back to the loose default', () => {
   assert.equal(inferContextWindow('totally-unknown-model'), 1048576);
   assert.equal(inferContextWindow(undefined), 1048576);
+});
+
+test('inferReasoning, inferVision, and inferMaxTokens classify models accurately', () => {
+  assert.equal(inferReasoning('deepseek-ai/deepseek-r1'), true);
+  assert.equal(inferReasoning('mistralai/mistral-7b-instruct-v0.3'), false);
+  assert.equal(inferReasoning('custom/plain', true), true);
+
+  assert.equal(inferVision('meta/llama-3.2-90b-vision-instruct'), true);
+  assert.equal(inferVision('moonshotai/kimi-k3'), true);
+  assert.equal(inferVision('mistralai/mistral-7b-instruct-v0.3'), false);
+
+  assert.equal(inferMaxTokens('deepseek-ai/deepseek-r1'), 32768);
+  assert.equal(inferMaxTokens('mistralai/mistral-7b-instruct-v0.3'), 16384);
+  assert.equal(inferMaxTokens('mistralai/mistral-7b-instruct-v0.3', 65536), 65536);
+});
+
+test('validateBaseUrl enforces HTTPS (or loopback HTTP) and rejects unsafe inputs', () => {
+  assert.deepEqual(validateBaseUrl('https://gateway.example.com/api/compat///'), {
+    ok: true,
+    url: 'https://gateway.example.com/api/compat',
+  });
+  assert.deepEqual(validateBaseUrl('http://127.0.0.1:8787/api/compat/'), {
+    ok: true,
+    url: 'http://127.0.0.1:8787/api/compat',
+  });
+  assert.equal(validateBaseUrl('').ok, false);
+  assert.equal(validateBaseUrl('http://remote.example.com/api/compat').ok, false);
+  assert.equal(validateBaseUrl('https://user:pass@gateway.example.com/api').ok, false);
+  assert.equal(validateBaseUrl('https://gateway.example.com/api?token=secret').ok, false);
+  assert.equal(validateBaseUrl('https://gateway.example.com/api\nEvil: 1').ok, false);
+});
+
+test('validateApiKey rejects empty, oversized, and header-injection values', () => {
+  assert.deepEqual(validateApiKey('  ob_live_key_12345  '), { ok: true, key: 'ob_live_key_12345' });
+  assert.equal(validateApiKey('   ').ok, false);
+  assert.equal(validateApiKey('key\r\nInjected-Header: 1').ok, false);
+  assert.equal(validateApiKey('key with spaces').ok, false);
+  assert.equal(validateApiKey('x'.repeat(513)).ok, false);
 });
