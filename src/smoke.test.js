@@ -335,7 +335,9 @@ test('detect, baseUrlStatus/setBaseUrl, setKey validation, test probe, and confi
   const mk = (obj) => ({ body: { getReader() { let done = false; const b = new TextEncoder().encode(JSON.stringify(obj)); return { async read() { if (done) return { done: true }; done = true; return { done: false, value: b }; }, async cancel() {} }; } } });
   const prevFetch = globalThis.fetch;
   const prevEnvUrl = process.env.ONE_BALANCE_BASE_URL;
+  const prevEnvKey = process.env.ONE_BALANCE_API_KEY;
   delete process.env.ONE_BALANCE_BASE_URL;
+  process.env.ONE_BALANCE_API_KEY = 'test-ob-key';
 
   try {
     globalThis.fetch = async (url, init) => {
@@ -350,6 +352,7 @@ test('detect, baseUrlStatus/setBaseUrl, setKey validation, test probe, and confi
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       if (u === 'https://gw.example.com/api/compat/chat/completions') {
+        assert.match(String(init.headers && init.headers.authorization || ''), /^Bearer \S+/);
         const parsed = JSON.parse(init.body);
         const chunk = parsed.model.includes('deepseek')
           ? 'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n'
@@ -424,5 +427,7 @@ test('detect, baseUrlStatus/setBaseUrl, setKey validation, test probe, and confi
     globalThis.fetch = prevFetch;
     if (prevEnvUrl !== undefined) process.env.ONE_BALANCE_BASE_URL = prevEnvUrl;
     else delete process.env.ONE_BALANCE_BASE_URL;
+    if (prevEnvKey !== undefined) process.env.ONE_BALANCE_API_KEY = prevEnvKey;
+    else delete process.env.ONE_BALANCE_API_KEY;
   }
 });

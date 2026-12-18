@@ -1348,7 +1348,7 @@ export function apply(ctx) {
     },
   }));
 
-  let resolveKeyFromContext = async () => {
+  resolveKeyFromContext = async () => {
     try {
       const resolved = await new Promise((done) => {
         ctx.inject(['credentials'], (scoped) => {
